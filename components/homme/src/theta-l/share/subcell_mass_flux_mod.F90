@@ -14,6 +14,12 @@ module subcell_mass_flux_mod
   !                          (subcell_integration: Pa times area on the unit sphere)
   !   smf_flux(i,j,f,k,ie) = mass that entered the cell through face f during the step,
   !                          f = 1 south, 2 east, 3 north, 4 west
+  !   smf_mom(i,j,f,k,ie)  = first moment of the profile of that mass along the face:
+  !                          integral of q(t) (t - 1/2) dt, where t in [0,1] is the place
+  !                          along the face in the direction of increasing reference
+  !                          coordinate and q(t) dt the mass that entered between t and
+  !                          t + dt. Only the divergence terms contribute: the masses moved
+  !                          by the viscosity and by the DSS count as uniform along the face.
   ! To round-off the fluxes satisfy
   !   closure:       mass at the end of the step - smf_mass0 = sum over f of smf_flux
   !   antisymmetry:  the two cells that share a face hold opposite values for it, also
@@ -42,6 +48,7 @@ module subcell_mass_flux_mod
   use bndry_mod,          only: bndry_exchangev
   use control_mod,        only: pmc_nc, pmc_flux_check, hypervis_scaling, qsplit, &
        dt_remap_factor, tstep_type, north, south, east, west, swest
+  use quadrature_mod,     only: gausslobatto, quadrature_t
   use derivative_mod,     only: derivative_t, gradient_sphere, subcell_integration, &
        subcell_div_fluxes, subcell_dss_fluxes, allocate_subcell_integration_matrix
   use dimensions_mod,     only: np, nlev, nelemd, max_corner_elem
@@ -61,10 +68,15 @@ module subcell_mass_flux_mod
 
   public :: smf_init1, smf_init2, smf_step_begin, smf_step_end
   public :: smf_add_div, smf_add_laplace, smf_save_local, smf_add_dss
-  public :: smf_flux, smf_mass0, smf_dg_halo
+  public :: smf_flux, smf_mom, smf_mass0, smf_dg_halo
 
   real (kind=real_kind), allocatable :: smf_flux(:,:,:,:,:)  ! (nc,nc,4,nlev,nelemd)
+  real (kind=real_kind), allocatable :: smf_mom(:,:,:,:,:)   ! (nc,nc,4,nlev,nelemd)
   real (kind=real_kind), allocatable :: smf_mass0(:,:,:,:)   ! (nc,nc,nlev,nelemd)
+  ! For the moments: the Lagrange polynomials of the GLL points at the cell boundaries
+  ! bnd(0:nc,np), their integrals over each cell imat(nc,np), and their integrals times
+  ! (t - 1/2) over each cell mmat(nc,np), with t in [0,1] the place in the cell.
+  real (kind=real_kind), allocatable :: bnd(:,:), imat(:,:), mmat(:,:)
 
   ! element-local values before the DSS, as packed (times spheremp): (np,np,nlev,nelemd)
   real (kind=real_kind), allocatable :: local(:,:,:,:)
@@ -76,21 +88,67 @@ module subcell_mass_flux_mod
   logical, allocatable :: has_diag(:,:,:)
 
   integer :: nstep_check = 0
-  real (kind=real_kind) :: worst(6) = 0
+  real (kind=real_kind) :: worst(7) = 0
 
 contains
 
   subroutine smf_init1()
     ! allocate; call outside threaded regions
 
+    ! Gauss-Legendre points and weights on [-1,1]
+    real (kind=real_kind), parameter :: gx(4) = (/ -0.861136311594052575224d0, &
+         -0.339981043584856264803d0, 0.339981043584856264803d0, 0.861136311594052575224d0 /)
+    real (kind=real_kind), parameter :: gw(4) = (/ 0.347854845137453857373d0, &
+         0.652145154862546142627d0, 0.652145154862546142627d0, 0.347854845137453857373d0 /)
+    type (quadrature_t) :: gll
+    real (kind=real_kind) :: gp(np), l(np), t
+    integer :: c, q
+
     if (pmc_nc <= 0) return
     allocate(smf_flux(pmc_nc,pmc_nc,4,nlev,nelemd), smf_mass0(pmc_nc,pmc_nc,nlev,nelemd), &
+         smf_mom(pmc_nc,pmc_nc,4,nlev,nelemd), &
          local(np,np,nlev,nelemd), sp_nbr(2,2,2,nelemd), has_diag(2,2,nelemd))
     smf_flux = 0
+    smf_mom = 0
     smf_mass0 = 0
     local = 0
     call allocate_subcell_integration_matrix(np, pmc_nc)
+
+    gll = gausslobatto(np)
+    gp = gll%points
+    deallocate(gll%points, gll%weights)
+    allocate(bnd(0:pmc_nc,np), imat(pmc_nc,np), mmat(pmc_nc,np))
+    do c = 0, pmc_nc
+       call lagrange_at(-1 + 2*real(c,real_kind)/pmc_nc, gp, bnd(c,:))
+    end do
+    imat = 0
+    mmat = 0
+    do c = 1, pmc_nc
+       do q = 1, 4
+          t = (1 + gx(q))/2
+          call lagrange_at(-1 + 2*(c - 1 + t)/pmc_nc, gp, l)
+          imat(c,:) = imat(c,:) + gw(q)/pmc_nc*l
+          mmat(c,:) = mmat(c,:) + gw(q)/pmc_nc*l*(t - 0.5_real_kind)
+       end do
+    end do
   end subroutine smf_init1
+
+
+  subroutine lagrange_at(x, gp, l)
+    ! the Lagrange polynomials of the points gp, at x
+
+    real (kind=real_kind), intent(in)  :: x, gp(np)
+    real (kind=real_kind), intent(out) :: l(np)
+
+    integer :: a, b
+
+    do a = 1, np
+       l(a) = 1
+       do b = 1, np
+          if (b /= a) l(a) = l(a)*(x - gp(b))/(gp(a) - gp(b))
+       end do
+    end do
+  end subroutine lagrange_at
 
 
   subroutine smf_init2(elem, hybrid, nets, nete)
@@ -146,6 +204,7 @@ contains
 
     do ie = nets, nete
        smf_flux(:,:,:,:,ie) = 0
+       smf_mom(:,:,:,:,ie) = 0
        do k = 1, nlev
           smf_mass0(:,:,k,ie) = subcell_integration(elem(ie)%state%dp3d(:,:,k,nt), np, &
                pmc_nc, elem(ie)%metdet)
@@ -162,7 +221,8 @@ contains
     type (element_t),      intent(in) :: elem
     real (kind=real_kind), intent(in) :: w             ! weight of the stage
 
-    real (kind=real_kind) :: v(np,np,2)
+    real (kind=real_kind) :: v(np,np,2), xb(0:pmc_nc,np), yb(np,0:pmc_nc), ws
+    integer :: i, j, n
 
     ! contravariant components
     v(:,:,1) = elem%Dinv(:,:,1,1)*vdp(:,:,1) + elem%Dinv(:,:,1,2)*vdp(:,:,2)
@@ -170,6 +230,23 @@ contains
     ! subcell_div_fluxes gives the flux out of each cell
     smf_flux(:,:,:,k,ie) = smf_flux(:,:,:,k,ie) &
          - w*subcell_div_fluxes(v, np, pmc_nc, elem%metdet)
+
+    ! First moments of the same fluxes along the faces. The mass flux in the reference
+    ! coordinates is the polynomial through metdet*v at the nodes.
+    n = pmc_nc
+    v(:,:,1) = v(:,:,1)*elem%metdet
+    v(:,:,2) = v(:,:,2)*elem%metdet
+    xb = matmul(bnd, v(:,:,1))              ! first component on the lines xi = boundary
+    yb = matmul(v(:,:,2), transpose(bnd))   ! second component on the lines eta = boundary
+    ws = w*scale_factor_inv
+    do j = 1, n
+       do i = 1, n
+          smf_mom(i,j,4,k,ie) = smf_mom(i,j,4,k,ie) + ws*sum(mmat(j,:)*xb(i-1,:))
+          smf_mom(i,j,2,k,ie) = smf_mom(i,j,2,k,ie) - ws*sum(mmat(j,:)*xb(i,:))
+          smf_mom(i,j,1,k,ie) = smf_mom(i,j,1,k,ie) + ws*sum(mmat(i,:)*yb(:,j-1))
+          smf_mom(i,j,3,k,ie) = smf_mom(i,j,3,k,ie) - ws*sum(mmat(i,:)*yb(:,j))
+       end do
+    end do
   end subroutine smf_add_div
 
 
@@ -338,14 +415,15 @@ contains
     real (kind=real_kind), intent(in) :: dt
 
     real (kind=real_kind) :: m1(pmc_nc,pmc_nc), res(pmc_nc,pmc_nc), col(pmc_nc,pmc_nc)
-    real (kind=real_kind) :: colm(pmc_nc,pmc_nc), mbar, err(6), fv(pmc_nc*pmc_nc,nlev)
+    real (kind=real_kind) :: colm(pmc_nc,pmc_nc), mbar, err(7), fv(pmc_nc*pmc_nc,nlev)
     real (kind=real_kind), allocatable :: v(:,:,:), halo(:,:,:)
-    integer :: ie, k, n, s, nslot, fa, fb, kk, i, j
+    integer :: ie, k, n, s, nslot, fa, fb, kk, i, j, m, k2
 
     n = pmc_nc
     ! the stage weights sum to 1/qsplit over the step
     do ie = nets, nete
        smf_flux(:,:,:,:,ie) = smf_flux(:,:,:,:,ie)*(dt*qsplit)
+       smf_mom(:,:,:,:,ie) = smf_mom(:,:,:,:,ie)*(dt*qsplit)
     end do
     if (pmc_flux_check <= 0) return
 
@@ -354,6 +432,8 @@ contains
     !   3 antisymmetry in elements 4 closure per column
     !   5 antisymmetry across element edges
     !   6 cell mass against the physics grid: its dp times its cell area
+    !   7 the linear flux profiles of the two cells at a face, at the two ends of the face
+    !     (inside elements and across element edges)
     err = 0
     do ie = nets, nete
        col = 0
@@ -372,6 +452,9 @@ contains
              err(3) = max(err(3), &
                   maxval(abs(smf_flux(i,:,2,k,ie) + smf_flux(i+1,:,4,k,ie)))/mbar, &
                   maxval(abs(smf_flux(:,i,3,k,ie) + smf_flux(:,i+1,1,k,ie)))/mbar)
+             err(7) = max(err(7), &
+                  6*maxval(abs(smf_mom(i,:,2,k,ie) + smf_mom(i+1,:,4,k,ie)))/mbar, &
+                  6*maxval(abs(smf_mom(:,i,3,k,ie) + smf_mom(:,i+1,1,k,ie)))/mbar)
           end do
           if (pmc_flux_check > 1) then
              do j = 1, n
@@ -433,16 +516,77 @@ contains
     end do
     deallocate(v, halo)
 
-    do i = 1, 6
+    ! The same for the flux profiles: the values q = flux -+ 6*moment at the two ends of
+    ! each boundary face. Set m = 1 holds the low end of face s at node 2 and the high end
+    ! of face n+1-s at node np-1, set m = 2 the other two ends, so that a neighbour that
+    ! runs along the edge the other way finds the matching end in the same set.
+    allocate(v(np,np,2*nlev*nslot), halo(0:np+1,0:np+1,2*nlev*nslot))
+    do ie = nets, nete
+       v = 0
+       do m = 1, 2
+          do s = 1, nslot
+             fa = s
+             fb = n+1-s
+             do k = 1, nlev
+                kk = ((m-1)*nslot + s-1)*nlev + k
+                v(2,1,kk)     = prof_end(fa,1,1,k,ie,m)
+                v(np-1,1,kk)  = prof_end(fb,1,1,k,ie,3-m)
+                v(2,np,kk)    = prof_end(fa,n,3,k,ie,m)
+                v(np-1,np,kk) = prof_end(fb,n,3,k,ie,3-m)
+                v(1,2,kk)     = prof_end(1,fa,4,k,ie,m)
+                v(1,np-1,kk)  = prof_end(1,fb,4,k,ie,3-m)
+                v(np,2,kk)    = prof_end(n,fa,2,k,ie,m)
+                v(np,np-1,kk) = prof_end(n,fb,2,k,ie,3-m)
+             end do
+          end do
+       end do
+       call edgeVpack_nlyr(edge_g, elem(ie)%desc, v, 2*nlev*nslot, 0, 2*nlev*nslot)
+    end do
+    call bndry_exchangeV(hybrid, edge_g)
+    do ie = nets, nete
+       call smf_dg_halo(edge_g, elem(ie)%desc, halo, 2*nlev*nslot, 0, 2*nlev*nslot)
+       do m = 1, 2
+          do s = 1, nslot
+             fa = s
+             fb = n+1-s
+             do k = 1, nlev
+                kk = ((m-1)*nslot + s-1)*nlev + k
+                mbar = sum(smf_mass0(:,:,k,ie))/n**2
+                err(7) = max(err(7), &
+                     abs(prof_end(fa,1,1,k,ie,m) + halo(2,0,kk))/mbar, &
+                     abs(prof_end(fb,1,1,k,ie,3-m) + halo(np-1,0,kk))/mbar, &
+                     abs(prof_end(fa,n,3,k,ie,m) + halo(2,np+1,kk))/mbar, &
+                     abs(prof_end(fb,n,3,k,ie,3-m) + halo(np-1,np+1,kk))/mbar, &
+                     abs(prof_end(1,fa,4,k,ie,m) + halo(0,2,kk))/mbar, &
+                     abs(prof_end(1,fb,4,k,ie,3-m) + halo(0,np-1,kk))/mbar, &
+                     abs(prof_end(n,fa,2,k,ie,m) + halo(np+1,2,kk))/mbar, &
+                     abs(prof_end(n,fb,2,k,ie,3-m) + halo(np+1,np-1,kk))/mbar)
+             end do
+          end do
+       end do
+    end do
+    deallocate(v, halo)
+
+    do i = 1, 7
        err(i) = ParallelMax(err(i), hybrid)
     end do
     if (hybrid%masterthread) then
        nstep_check = nstep_check + 1
        worst = max(worst, err)
-       write(iulog,'(a,i7,6es10.2)') 'smf check: step, closure, max flux, antisym in elem,'// &
-            ' column closure, antisym across edges, physics grid:', nstep_check, err
-       write(iulog,'(a,i7,6es10.2)') 'smf check: worst so far:', nstep_check, worst
+       write(iulog,'(a,i7,7es10.2)') 'smf check: step, closure, max flux, antisym in elem,'// &
+            ' column closure, antisym across edges, physics grid, profiles:', nstep_check, err
+       write(iulog,'(a,i7,7es10.2)') 'smf check: worst so far:', nstep_check, worst
     end if
   end subroutine smf_step_end
+
+
+  function prof_end(i, j, f, k, ie, m) result(q)
+    ! the linear flux profile of face f of cell (i,j) at its low (m = 1) or high (m = 2) end
+
+    integer, intent(in) :: i, j, f, k, ie, m
+    real (kind=real_kind) :: q
+
+    q = smf_flux(i,j,f,k,ie) + (2*m - 3)*6*smf_mom(i,j,f,k,ie)
+  end function prof_end
 
 end module subcell_mass_flux_mod

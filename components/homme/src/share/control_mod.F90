@@ -130,6 +130,11 @@ module control_mod
  !                 counted for particles that started with at most this much air above
  !                 them (Pa); for prescribed flows that return only part of the air
  real (kind=real_kind), public :: pmc_ret_cmax = 1.0d99
+ ! pmc_order:      flux-matched velocity inside a cell. 1: the normal mass flux is uniform
+ !                 along each face (velocity linear between opposite faces). 2: the normal
+ !                 mass flux varies linearly along each face, with the first moment of the
+ !                 dynamical core's own flux profile.
+ integer, public :: pmc_order = 1
 
  integer, public :: cubed_sphere_map = -1  ! -1 = chosen at run time
                                            !  0 = equi-angle Gnomonic (default)

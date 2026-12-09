@@ -49,7 +49,7 @@ module pmc_particle_mod
   !
   use bndry_mod,          only: bndry_exchangev
   use control_mod,        only: pmc_nc, pmc_npart, pmc_stat_freq, pmc_transport, pmc_ref, &
-       pmc_out_freq, pmc_ret_cmax, use_moisture
+       pmc_out_freq, pmc_ret_cmax, pmc_order, use_moisture
   use derivative_mod,     only: subcell_integration
   use dimensions_mod,     only: np, nlev, nelemd, nelem, ne, qsize
   use edge_mod,           only: edge_g, edgevpack_nlyr
@@ -60,7 +60,7 @@ module pmc_particle_mod
        MPI_STATUS_SIZE
   use physical_constants, only: scale_factor_inv, rearth, dd_pi
   use quadrature_mod,     only: gausslobatto, quadrature_t
-  use subcell_mass_flux_mod, only: smf_flux, smf_mass0, smf_dg_halo
+  use subcell_mass_flux_mod, only: smf_flux, smf_mom, smf_mass0, smf_dg_halo
 
   implicit none
   private
@@ -648,6 +648,10 @@ contains
        nstuck = nstuck + 1
        return
     end if
+    if (pmc_order == 2) then
+       call move_one_o2(p, dest)
+       return
+    end if
     ie = p_ie(p)
     i = p_i(p)
     j = p_j(p)
@@ -770,6 +774,377 @@ contains
     p_y(p) = y
     p_tau(p) = tau
   end subroutine move_one
+
+
+  subroutine move_one_o2(p, dest)
+    ! As move_one, with a mass flux that varies linearly along each face (pmc_order = 2).
+    !
+    ! With f the inward face fluxes of the cell and g their first moments along the faces
+    ! (smf_mom), the mass flux in the cell is that of move_one plus the curl of
+    !   psi = ((1-x) cw + x ce)(y^2-y) + ((1-y) cs + y cn)(x^2-x),
+    !   cs = -6 g_s, ce = -6 g_e, cn = 6 g_n, cw = 6 g_w.
+    ! psi is zero at the four corners, so the face fluxes are unchanged. On each face the
+    ! normal flux has the profile f + 12 g (t - 1/2), the same from both sides, and the
+    ! divergence is the same uniform one as before. The consistency with the cell masses
+    ! is therefore unchanged. In the stretched time sigma, d sigma = d tau/m,
+    !   dx/dsigma = f_w (1-x) - f_e x + ((1-x) cw + x ce)(2y-1) + (cn - cs)(x^2-x)
+    !   dy/dsigma = f_s (1-y) - f_n y - (ce - cw)(y^2-y) - ((1-y) cs + y cn)(2x-1).
+    ! cell_path_o2 integrates this path in one cell.
+
+    integer, intent(in)  :: p
+    integer, intent(out) :: dest
+
+    real (kind=real_kind), parameter :: tol = 1e-12_real_kind
+    real (kind=real_kind) :: f(4), c(4), m0, dm, mt, x, y, tau, sig, sig_end
+    integer :: ie, i, j, k, it, e, nzero
+    logical :: fail
+
+    dest = -1
+    ie = p_ie(p)
+    i = p_i(p)
+    j = p_j(p)
+    k = p_k(p)
+    x = p_x(p)
+    y = p_y(p)
+    tau = p_tau(p)
+    nzero = 0
+
+    do it = 1, max_cross
+       f = smf_flux(i,j,:,k,ie)
+       c(1) = -6*smf_mom(i,j,1,k,ie)
+       c(2) = -6*smf_mom(i,j,2,k,ie)
+       c(3) = 6*smf_mom(i,j,3,k,ie)
+       c(4) = 6*smf_mom(i,j,4,k,ie)
+       m0 = smf_mass0(i,j,k,ie)
+       dm = f(1) + f(2) + f(3) + f(4)
+       mt = m0 + tau*dm
+       sig_end = (1 - tau)/mt*log1p_over(dm*(1 - tau)/mt)
+
+       call cell_path_o2(f, c, sig_end, x, y, sig, e, fail)
+       if (fail) nstuck = nstuck + 1
+       if (e == 0) then
+          tau = 1
+          exit
+       end if
+       tau = min(1.0_real_kind, tau + mt*sig*expp_over(dm*sig))
+       if (sig > 0) then
+          nzero = 0
+       else
+          nzero = nzero + 1
+          if (nzero > 2) then
+             ! pushed to this face from both sides: stay just inside it
+             if (e == 2) x = 1 - tol
+             if (e == 4) x = tol
+             if (e == 3) y = 1 - tol
+             if (e == 1) y = tol
+             nstuck = nstuck + 1
+             tau = 1
+             exit
+          end if
+       end if
+
+       select case (e)
+       case (1)
+          y = 0
+       case (2)
+          x = 1
+       case (3)
+          y = 1
+       case (4)
+          x = 0
+       end select
+       call cross_face(e, ie, i, j, x, y, dest)
+       if (dest >= 0) exit
+    end do
+    if (it > max_cross) then
+       nstuck = nstuck + 1
+       tau = 1
+    end if
+    ncross_max = max(ncross_max, it - 1)
+
+    p_ie(p) = ie
+    p_i(p) = i
+    p_j(p) = j
+    p_x(p) = x
+    p_y(p) = y
+    p_tau(p) = tau
+  end subroutine move_one_o2
+
+
+  ! >>> cell path: these routines use nothing but real_kind and are tested on their own
+  subroutine cell_path_o2(f, c, sig_end, x, y, sig, e, fail)
+    ! Follow the mass flux flux_vel(f, c) in the unit cell from (x,y) for the stretched
+    ! time sig_end, or until the path leaves the cell. On return (x,y) is the new place,
+    ! sig the stretched time used and e the face through which the path leaves (1 south,
+    ! 2 east, 3 north, 4 west, 0: it stays in the cell). fail: the search did not converge.
+    !
+    ! The path is integrated with fourth-order Runge-Kutta steps of at most hmax of a
+    ! cell. When a step ends outside the cell, the length of the step is sought for which
+    ! it ends within tol outside the cell, by the secant rule safeguarded with bisection.
+    ! A path that starts on a face where the flux points out of the cell leaves at once.
+
+    real (kind=real_kind), intent(in)    :: f(4), c(4), sig_end
+    real (kind=real_kind), intent(inout) :: x, y
+    real (kind=real_kind), intent(out)   :: sig
+    integer,               intent(out)   :: e
+    logical,               intent(out)   :: fail
+
+    real (kind=real_kind), parameter :: tol = 1e-12_real_kind, hmax = 0.125_real_kind
+    integer, parameter :: max_sub = 1000, max_try = 200
+    real (kind=real_kind) :: vmax, h, x1, y1, hlo, xlo, ylo, hhi, xhi, yhi, hm, xm, ym
+    real (kind=real_kind) :: glo, ghi, u, v
+    integer :: sub, try, side, same
+
+    sig = 0
+    e = 0
+    fail = .false.
+    vmax = max(max(abs(f(4)), abs(f(2))) + max(abs(c(4)), abs(c(2))) + abs(c(3) - c(1))/4, &
+         max(abs(f(1)), abs(f(3))) + max(abs(c(1)), abs(c(3))) + abs(c(2) - c(4))/4)
+
+    do sub = 1, max_sub
+       if (sig >= sig_end*(1 - 1e-14_real_kind)) return
+       if (x <= 0 .or. x >= 1 .or. y <= 0 .or. y >= 1) then
+          call flux_vel(f, c, x, y, u, v)
+          if (y <= 0 .and. v < 0) e = 1
+          if (x >= 1 .and. u > 0) e = 2
+          if (y >= 1 .and. v > 0) e = 3
+          if (x <= 0 .and. u < 0) e = 4
+          if (e /= 0) return
+       end if
+       h = sig_end - sig
+       if (vmax*h > hmax) h = hmax/vmax
+       call rk4_flux(f, c, x, y, h, x1, y1)
+       if (in_cell(x1, y1)) then
+          x = x1
+          y = y1
+          sig = sig + h
+          cycle
+       end if
+
+       ! the step leaves the cell: hlo is a step that ends in the cell, hhi one that
+       ! ends outside
+       hlo = 0
+       xlo = x
+       ylo = y
+       hhi = h
+       xhi = x1
+       yhi = y1
+       side = 0
+       same = 0
+       do try = 1, max_try
+          call overshoot(xhi, yhi, e, ghi)
+          if (ghi <= tol) exit
+          glo = face_side(e, xlo, ylo)
+          if (glo >= -tol) then
+             ! the inner end is on the face already: the path leaves there if the flux
+             ! points out, otherwise it first moves into the cell and returns to the face
+             call flux_vel(f, c, xlo, ylo, u, v)
+             if ((e == 1 .and. v < 0) .or. (e == 2 .and. u > 0) &
+                  .or. (e == 3 .and. v > 0) .or. (e == 4 .and. u < 0)) then
+                hhi = hlo
+                xhi = xlo
+                yhi = ylo
+                exit
+             end if
+          end if
+          hm = hlo + (hhi - hlo)*glo/(glo - ghi)
+          if (same >= 2 .or. hm <= hlo .or. hm >= hhi) then
+             hm = (hlo + hhi)/2
+             same = 0
+          end if
+          if (hm <= hlo .or. hm >= hhi) exit ! no number between the two: take hhi
+          call rk4_flux(f, c, x, y, hm, xm, ym)
+          if (in_cell(xm, ym)) then
+             hlo = hm
+             xlo = xm
+             ylo = ym
+             if (side /= 1) same = 0
+             side = 1
+          else
+             hhi = hm
+             xhi = xm
+             yhi = ym
+             if (side /= 2) same = 0
+             side = 2
+          end if
+          same = same + 1
+       end do
+       if (try > max_try) fail = .true.
+       x = min(1.0_real_kind, max(0.0_real_kind, xhi))
+       y = min(1.0_real_kind, max(0.0_real_kind, yhi))
+       sig = sig + hhi
+       return
+    end do
+    fail = .true.
+  end subroutine cell_path_o2
+
+
+  function in_cell(x, y) result(r)
+    real (kind=real_kind), intent(in) :: x, y
+    logical :: r
+    r = x >= 0 .and. x <= 1 .and. y >= 0 .and. y <= 1
+  end function in_cell
+
+
+  subroutine overshoot(x, y, e, g)
+    ! the face of the unit cell that (x,y) lies furthest beyond, and how far
+
+    real (kind=real_kind), intent(in)  :: x, y
+    integer,               intent(out) :: e
+    real (kind=real_kind), intent(out) :: g
+
+    e = 1
+    g = -y
+    if (x - 1 > g) then
+       e = 2
+       g = x - 1
+    end if
+    if (y - 1 > g) then
+       e = 3
+       g = y - 1
+    end if
+    if (-x > g) then
+       e = 4
+       g = -x
+    end if
+  end subroutine overshoot
+
+
+  function face_side(e, x, y) result(g)
+    ! how far (x,y) lies beyond face e of the unit cell (negative: on the inner side)
+
+    integer,               intent(in) :: e
+    real (kind=real_kind), intent(in) :: x, y
+    real (kind=real_kind) :: g
+
+    select case (e)
+    case (1)
+       g = -y
+    case (2)
+       g = x - 1
+    case (3)
+       g = y - 1
+    case default
+       g = -x
+    end select
+  end function face_side
+
+
+  subroutine rk4_flux(f, c, x, y, h, x1, y1)
+    ! one Runge-Kutta step of length h (stretched time) in the mass flux flux_vel(f, c)
+
+    real (kind=real_kind), intent(in)  :: f(4), c(4), x, y, h
+    real (kind=real_kind), intent(out) :: x1, y1
+
+    real (kind=real_kind) :: u(4), v(4)
+
+    call flux_vel(f, c, x, y, u(1), v(1))
+    call flux_vel(f, c, x + h/2*u(1), y + h/2*v(1), u(2), v(2))
+    call flux_vel(f, c, x + h/2*u(2), y + h/2*v(2), u(3), v(3))
+    call flux_vel(f, c, x + h*u(3), y + h*v(3), u(4), v(4))
+    x1 = x + h/6*(u(1) + 2*u(2) + 2*u(3) + u(4))
+    y1 = y + h/6*(v(1) + 2*v(2) + 2*v(3) + v(4))
+  end subroutine rk4_flux
+
+
+  subroutine flux_vel(f, c, x, y, u, v)
+    ! Mass flux at (x,y) in the unit cell: f are the masses that enter through the faces
+    ! and c the coefficients of the stream function of move_one_o2, both in the order
+    ! south, east, north, west.
+
+    real (kind=real_kind), intent(in)  :: f(4), c(4), x, y
+    real (kind=real_kind), intent(out) :: u, v
+
+    u = f(4)*(1 - x) - f(2)*x + ((1 - x)*c(4) + x*c(2))*(2*y - 1) + (c(3) - c(1))*(x*x - x)
+    v = f(1)*(1 - y) - f(3)*y - (c(2) - c(4))*(y*y - y) - ((1 - y)*c(1) + y*c(3))*(2*x - 1)
+  end subroutine flux_vel
+  ! <<< cell path
+
+
+  subroutine cross_face(face, ie, i, j, x, y, dest)
+    ! Take a particle that is on a face of its cell (1 south, 2 east, 3 north, 4 west) into
+    ! the cell on the other side. dest becomes the task that owns the new element if it is
+    ! another one.
+
+    integer,               intent(in)    :: face
+    integer,               intent(inout) :: ie, i, j, dest
+    real (kind=real_kind), intent(inout) :: x, y
+
+    real (kind=real_kind) :: t
+    integer :: e, idx
+
+    e = 0
+    select case (face)
+    case (1)
+       if (j > 1) then
+          j = j - 1
+          y = 1
+       else
+          e = 1
+       end if
+       idx = i
+       t = x
+    case (2)
+       if (i < pmc_nc) then
+          i = i + 1
+          x = 0
+       else
+          e = 2
+       end if
+       idx = j
+       t = y
+    case (3)
+       if (j < pmc_nc) then
+          j = j + 1
+          y = 0
+       else
+          e = 3
+       end if
+       idx = i
+       t = x
+    case (4)
+       if (i > 1) then
+          i = i - 1
+          x = 1
+       else
+          e = 4
+       end if
+       idx = j
+       t = y
+    end select
+    if (e == 0) return
+
+    ! into the neighbouring element: idx and t are the cell and the position along the
+    ! shared edge
+    if (nbr_rev(e,ie)) then
+       idx = pmc_nc + 1 - idx
+       t = 1 - t
+    end if
+    select case (nbr_edge(e,ie))
+    case (1)
+       i = idx
+       x = t
+       j = 1
+       y = 0
+    case (2)
+       i = pmc_nc
+       x = 1
+       j = idx
+       y = t
+    case (3)
+       i = idx
+       x = t
+       j = pmc_nc
+       y = 1
+    case (4)
+       i = 1
+       x = 0
+       j = idx
+       y = t
+    end select
+    if (nbr_rank(e,ie) /= myrank) dest = nbr_rank(e,ie)
+    ie = nbr_ie(e,ie)
+  end subroutine cross_face
 
 
   subroutine move_one_interp(p, dest)

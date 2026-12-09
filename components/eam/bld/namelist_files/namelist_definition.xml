@@ -6753,6 +6753,20 @@ cells and layers. 0 writes none.
 Default: 0
 </entry>
 
+<entry id="pmc_ret_cmax" type="real" category="se"
+       group="ctl_nl" valid_values="" >
+Test particles of the PartMC coupling: count the distance from the starting point only
+for particles that started with at most this much air above them (Pa).
+Default: 1e99
+</entry>
+
+<entry id="pmc_order" type="integer" category="se"
+       group="ctl_nl" valid_values="1,2" >
+Flux-matched particle velocity of the PartMC coupling. 1: the normal mass flux is uniform
+along each cell face. 2: it varies linearly along each face.
+Default: 1
+</entry>
+
 <entry id="vtheta_thresh" type="real" category="se"
        group="ctl_nl" valid_values="" >
 Minimum threshold for virtual potential temperature in the theta dycore.
