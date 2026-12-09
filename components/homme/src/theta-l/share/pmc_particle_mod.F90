@@ -35,17 +35,21 @@ module pmc_particle_mod
   ! pmc_transport = 2 is a control: the horizontal motion uses the wind interpolated to
   ! the particle instead of the mass fluxes (move_one_interp); all else is the same.
   !
+  ! pmc_transport = 3 compares the two kinds of path: instead of the random particles,
+  ! pairs start from the same fixed points of every element and layer, one particle of
+  ! each pair is moved in each way, and the distance between the two is printed.
+  !
   use bndry_mod,          only: bndry_exchangev
   use control_mod,        only: pmc_nc, pmc_npart, pmc_stat_freq, pmc_transport
   use derivative_mod,     only: subcell_integration
-  use dimensions_mod,     only: np, nlev, nelemd, nelem
+  use dimensions_mod,     only: np, nlev, nelemd, nelem, ne
   use edge_mod,           only: edge_g, edgevpack_nlyr
   use element_mod,        only: element_t
   use hybrid_mod,         only: hybrid_t
   use kinds,              only: iulog, real_kind
   use parallel_mod,       only: abortmp, MPIreal_t, MPIinteger_t, MPI_SUM, MPI_MAX, &
        MPI_STATUS_SIZE
-  use physical_constants, only: scale_factor_inv
+  use physical_constants, only: scale_factor_inv, rearth, dd_pi
   use quadrature_mod,     only: gausslobatto, quadrature_t
   use subcell_mass_flux_mod, only: smf_flux, smf_mass0, smf_dg_halo
 
@@ -90,6 +94,12 @@ module pmc_particle_mod
   integer :: ncross_max = 0, nmigrated = 0, nstuck = 0
 
   integer, parameter :: max_cross = 10000   ! cell crossings of one particle in one step
+  ! pmc_transport = 3: starting points of the pairs in the reference element; the label
+  ! of a particle is plus (moved by the fluxes) or minus (by the interpolated wind) the
+  ! number of its pair
+  integer, parameter :: npts = 4
+  real (kind=real_kind), parameter :: pair_xi(npts)  = (/ -0.55d0, 0.35d0, 0.55d0, -0.35d0 /)
+  real (kind=real_kind), parameter :: pair_eta(npts) = (/ -0.35d0, -0.55d0, 0.35d0, 0.55d0 /)
   integer, parameter :: tag = 7301
 
 contains
@@ -107,28 +117,32 @@ contains
     real (kind=real_kind) :: vm(np,np,2)
     integer :: ie, k
 
-    if (pmc_npart <= 0) return
-    if (pmc_nc <= 0) call abortmp('pmc_npart > 0 needs pmc_nc > 0')
+    if (pmc_npart <= 0 .and. pmc_transport /= 3) return
+    if (pmc_nc <= 0) call abortmp('pmc particles need pmc_nc > 0')
     if (nets /= 1 .or. nete /= nelemd) &
          call abortmp('pmc particles: horizontal threading is not supported')
 
     if (.not. started) then
        allocate(mass_end(pmc_nc,pmc_nc,nlev,nelemd))
-       if (pmc_transport == 2) then
+       if (pmc_transport >= 2) then
           allocate(disp(np,np,2,nlev,nelemd))
           gll = gausslobatto(np)
           gp = gll%points
           deallocate(gll%points, gll%weights)
        end if
        call topology_init(elem, hybrid)
-       call create_particles(hybrid)
-       call statistics(hybrid, smf_mass0)
+       if (pmc_transport == 3) then
+          call create_pairs(elem)
+       else
+          call create_particles(hybrid)
+          call statistics(hybrid, smf_mass0)
+       end if
        started = .true.
     else
        call rebin()
     end if
 
-    if (pmc_transport == 2) then
+    if (pmc_transport >= 2) then
        ! mean of the winds at the two ends of the step, as contravariant components
        do ie = 1, nelemd
           do k = 1, nlev
@@ -150,7 +164,13 @@ contains
     end do
     nstep = nstep + 1
     if (pmc_stat_freq > 0) then
-       if (mod(nstep, pmc_stat_freq) == 0) call statistics(hybrid, mass_end)
+       if (mod(nstep, pmc_stat_freq) == 0) then
+          if (pmc_transport == 3) then
+             call pair_statistics(elem, hybrid)
+          else
+             call statistics(hybrid, mass_end)
+          end if
+       end if
     end if
   end subroutine pmc_step
 
@@ -278,6 +298,39 @@ contains
        end do
     end do
   end subroutine create_particles
+
+
+  subroutine create_pairs(elem)
+    ! pmc_transport = 3: two particles at each of npts points of every element and layer
+
+    type (element_t), intent(in) :: elem(:)
+
+    real (kind=real_kind) :: a
+    integer :: ie, k, q, m, g
+
+    call reserve(2*npts*nlev*nelemd)
+    do ie = 1, nelemd
+       do k = 1, nlev
+          do q = 1, npts
+             g = ((elem(ie)%GlobalId - 1)*nlev + (k - 1))*npts + q
+             do m = 1, 2
+                npart = npart + 1
+                p_ie(npart) = ie
+                a = (pair_xi(q) + 1)/2*pmc_nc
+                p_i(npart) = min(pmc_nc, int(a) + 1)
+                p_x(npart) = a - (p_i(npart) - 1)
+                a = (pair_eta(q) + 1)/2*pmc_nc
+                p_j(npart) = min(pmc_nc, int(a) + 1)
+                p_y(npart) = a - (p_j(npart) - 1)
+                p_k(npart) = k
+                p_s(npart) = 0.5_real_kind
+                p_tau(npart) = 0
+                p_id(npart) = (3 - 2*m)*real(g, real_kind)
+             end do
+          end do
+       end do
+    end do
+  end subroutine create_pairs
 
 
   function poisson(lam) result(n)
@@ -412,7 +465,7 @@ contains
        round = round + 1
        p = first
        do while (p <= npart)
-          if (pmc_transport == 2) then
+          if (pmc_transport == 2 .or. (pmc_transport == 3 .and. p_id(p) < 0)) then
              call move_one_interp(p, dest)
           else
              call move_one(p, dest)
@@ -684,16 +737,8 @@ contains
     real (kind=real_kind) :: lx(np), ly(np)
     integer :: a, b
 
-    do a = 1, np
-       lx(a) = 1
-       ly(a) = 1
-       do b = 1, np
-          if (b /= a) then
-             lx(a) = lx(a)*(xi - gp(b))/(gp(a) - gp(b))
-             ly(a) = ly(a)*(eta - gp(b))/(gp(a) - gp(b))
-          end if
-       end do
-    end do
+    call lagrange(xi, lx)
+    call lagrange(eta, ly)
     u = 0
     do b = 1, np
        do a = 1, np
@@ -702,6 +747,23 @@ contains
        end do
     end do
   end function interp_disp
+
+
+  subroutine lagrange(x, l)
+    ! the np Lagrange polynomials of the GLL points, at x
+
+    real (kind=real_kind), intent(in)  :: x
+    real (kind=real_kind), intent(out) :: l(np)
+
+    integer :: a, b
+
+    do a = 1, np
+       l(a) = 1
+       do b = 1, np
+          if (b /= a) l(a) = l(a)*(x - gp(b))/(gp(a) - gp(b))
+       end do
+    end do
+  end subroutine lagrange
 
 
   subroutine exit_time(x, v, b, vlow, vhigh, sig, xend)
@@ -850,6 +912,75 @@ contains
   end subroutine exchange
 
 
+  subroutine pair_statistics(elem, hybrid)
+    ! pmc_transport = 3: how far apart the two particles of each pair are, on the sphere
+    ! and in the vertical (in layers)
+
+    type (element_t), intent(in) :: elem(:)
+    type (hybrid_t),  intent(in) :: hybrid
+
+    real (kind=real_kind), allocatable :: loc(:,:,:), glob(:,:,:)
+    real (kind=real_kind) :: r(3), c(3,np,np), lx(np), ly(np), d, dk, s1, s2, dmax, sk
+    integer :: npair, p, ie, g, m, a, b, last, ierr, nsame
+
+    npair = nelem*nlev*npts
+    ! (x, y, z on the unit sphere and layer plus fraction; flux or wind; pair)
+    allocate(loc(4,2,npair), glob(4,2,npair))
+    loc = 0
+    last = 0
+    do p = 1, npart
+       ie = p_ie(p)
+       if (ie /= last) then
+          do b = 1, np
+             do a = 1, np
+                c(1,a,b) = cos(elem(ie)%spherep(a,b)%lat)*cos(elem(ie)%spherep(a,b)%lon)
+                c(2,a,b) = cos(elem(ie)%spherep(a,b)%lat)*sin(elem(ie)%spherep(a,b)%lon)
+                c(3,a,b) = sin(elem(ie)%spherep(a,b)%lat)
+             end do
+          end do
+          last = ie
+       end if
+       call lagrange(-1 + 2*((p_i(p) - 1) + p_x(p))/pmc_nc, lx)
+       call lagrange(-1 + 2*((p_j(p) - 1) + p_y(p))/pmc_nc, ly)
+       r = 0
+       do b = 1, np
+          do a = 1, np
+             r = r + lx(a)*ly(b)*c(:,a,b)
+          end do
+       end do
+       g = nint(abs(p_id(p)))
+       m = merge(1, 2, p_id(p) > 0)
+       loc(1:3,m,g) = r/sqrt(sum(r*r))
+       loc(4,m,g) = p_k(p) - 1 + p_s(p)
+    end do
+    call MPI_Allreduce(loc, glob, size(loc), MPIreal_t, MPI_SUM, hybrid%par%comm, ierr)
+
+    if (hybrid%masterthread) then
+       s1 = 0
+       s2 = 0
+       dmax = 0
+       sk = 0
+       nsame = 0
+       do g = 1, npair
+          d = 2*asin(min(1.0_real_kind, sqrt(sum((glob(1:3,1,g) - glob(1:3,2,g))**2))/2))
+          s1 = s1 + d
+          s2 = s2 + d*d
+          dmax = max(dmax, d)
+          dk = glob(4,1,g) - glob(4,2,g)
+          sk = sk + dk*dk
+          if (int(glob(4,1,g)) == int(glob(4,2,g))) nsame = nsame + 1
+       end do
+       ! distances in km; the cell width is a quarter of a great circle over ne*pmc_nc
+       write(iulog,'(a,i7,i9,5f11.3,f8.4)') 'pmc pair: step, pairs, mean, rms and max'// &
+            ' distance (km), cell width (km), rms difference in layers, fraction in the'// &
+            ' same layer:', nstep, npair, s1/npair*rearth/1000, sqrt(s2/npair)*rearth/1000, &
+            dmax*rearth/1000, dd_pi/2*rearth/1000/(ne*pmc_nc), sqrt(sk/npair), &
+            real(nsame, real_kind)/npair
+    end if
+    deallocate(loc, glob)
+  end subroutine pair_statistics
+
+
   subroutine statistics(hybrid, mass)
     ! Compare the particle counts n with their expectation lam = cnum*mass. For counts
     ! that are Poisson with these means, chi2 = mean of (n - lam)^2/lam is 1 whatever
@@ -857,14 +988,16 @@ contains
     !   1 cell and layer             2 element and layer (pmc_nc^2 cells)
     !   3 cell column (all layers)   4 element column
     !   5 layer (all cells of the globe)
-    ! Transport errors that are systematic show up in the larger groups first.
+    ! Transport errors that are systematic show up in the larger groups first. Group 1 is
+    ! also given for the cells of the lowest layer alone, and for the layer where it is
+    ! largest.
 
     type (hybrid_t),       intent(in) :: hybrid
     real (kind=real_kind), intent(in) :: mass(:,:,:,:)
 
     integer, allocatable :: cnt(:,:,:,:)
-    real (kind=real_kind) :: loc(9+2*nlev), glob(9+2*nlev), lam, n, chi2(5), bias
-    integer :: p, ie, k, ierr, imax(3), gmax(3)
+    real (kind=real_kind) :: loc(9+3*nlev), glob(9+3*nlev), lam, n, chi2(7), bias
+    integer :: p, ie, k, ierr, imax(3), gmax(3), kmax
 
     allocate(cnt(pmc_nc,pmc_nc,nlev,nelemd))
     cnt = 0
@@ -873,7 +1006,8 @@ contains
     end do
 
     ! loc: 1-4 sums of (n-lam)^2/lam for groups 1-4, 5-8 the numbers of groups, 9 the
-    ! number of particles, then the layer totals of n and of lam
+    ! number of particles, then for each layer the totals of n and of lam and the sum of
+    ! (n-lam)^2/lam over its cells
     loc = 0
     do ie = 1, nelemd
        loc(1) = loc(1) + sum((cnt(:,:,:,ie) - cnum*mass(:,:,:,ie))**2/(cnum*mass(:,:,:,ie)))
@@ -885,6 +1019,8 @@ contains
           loc(6) = loc(6) + 1
           loc(9+k) = loc(9+k) + n
           loc(9+nlev+k) = loc(9+nlev+k) + lam
+          loc(9+2*nlev+k) = loc(9+2*nlev+k) &
+               + sum((cnt(:,:,k,ie) - cnum*mass(:,:,k,ie))**2/(cnum*mass(:,:,k,ie)))
        end do
        loc(3) = loc(3) + sum((sum(cnt(:,:,:,ie), 3) - cnum*sum(mass(:,:,:,ie), 3))**2 &
             /(cnum*sum(mass(:,:,:,ie), 3)))
@@ -905,10 +1041,16 @@ contains
     chi2(1:4) = glob(1:4)/glob(5:8)
     chi2(5) = sum((glob(10:9+nlev) - glob(10+nlev:9+2*nlev))**2/glob(10+nlev:9+2*nlev))/nlev
     bias = maxval(abs(glob(10:9+nlev)/glob(10+nlev:9+2*nlev) - 1))
+    ! cells of one layer: glob(5)/nlev of them
+    kmax = maxloc(glob(10+2*nlev:9+3*nlev), 1)
+    chi2(6) = glob(9+3*nlev)/(glob(5)/nlev)
+    chi2(7) = glob(9+2*nlev+kmax)/(glob(5)/nlev)
     if (hybrid%masterthread) then
-       write(iulog,'(a,i7,f14.0,5f9.4,es10.2,3i9)') 'pmc stat: step, particles, chi2 by'// &
-            ' cell, elem layer, cell column, elem column, layer, max layer bias,'// &
-            ' max crossings, migrated, stuck:', nstep, glob(9), chi2, bias, gmax
+       write(iulog,'(a,i7,f14.0,5f9.4,es10.2,3i9,2f9.4,i4)') 'pmc stat: step, particles,'// &
+            ' chi2 by cell, elem layer, cell column, elem column, layer, max layer bias,'// &
+            ' max crossings, migrated, stuck, chi2 by cell in the lowest layer and in'// &
+            ' the worst layer, that layer:', nstep, glob(9), chi2(1:5), bias, gmax, &
+            chi2(6:7), kmax
     end if
   end subroutine statistics
 

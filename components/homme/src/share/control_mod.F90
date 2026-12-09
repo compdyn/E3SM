@@ -111,7 +111,9 @@ module control_mod
  !                 grid with pmc_nc cells per element side)
  ! pmc_npart:      mean number of passive test particles per cell and layer (0 = none)
  ! pmc_transport:  how the test particles move: 1 = with the sub-element mass fluxes;
- !                 2 = with winds interpolated to the particle (a control)
+ !                 2 = with winds interpolated to the particle (a control);
+ !                 3 = pairs of particles from the same points, one moved each way, to
+ !                 compare the paths (no pmc_npart random particles then)
  ! pmc_stat_freq:  print particle statistics every this many dynamics steps (0 = never)
  integer, public :: pmc_nc = 0
  integer, public :: pmc_flux_check = 0
