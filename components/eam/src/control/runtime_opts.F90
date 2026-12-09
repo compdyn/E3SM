@@ -25,7 +25,7 @@ use cam_logfile,     only: iulog
 use pspect
 use units
 use constituents,    only: pcnst, readtrace
-use tracers,         only: tracers_flag
+use tracers,         only: tracers_flag, tracers_passive
 use time_manager,    only: dtime
 use filenames,       only: ncdata, bnd_topo, &
                            caseid, &
@@ -324,7 +324,7 @@ contains
                      seed_custom ,&
                      seed_clock ,&
                      readtrace, rayk0, raykrange, raytau0, &
-                     tracers_flag, &
+                     tracers_flag, tracers_passive, &
                      indirect, &
                      print_step_cost,  &
                      phys_chnk_fdim,  &
@@ -660,6 +660,7 @@ subroutine distnl
    call mpibcast (raytau0  ,1,mpir8,0,mpicom)
 
    call mpibcast (tracers_flag,1,mpilog,0,mpicom)
+   call mpibcast (tracers_passive,1,mpilog,0,mpicom)
    call mpibcast (readtrace   ,1,mpilog,0,mpicom)
    call mpibcast (adiabatic   ,1,mpilog,0,mpicom)
    call mpibcast (ideal_phys  ,1,mpilog,0,mpicom)

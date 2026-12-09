@@ -907,6 +907,7 @@ subroutine zm_conv_tend_2( state,  ptend,  ztodt, pbuf, mu, eu, du, md, ed, dp, 
    use time_manager,       only: get_nstep
    use physics_buffer,     only: pbuf_get_index, pbuf_get_field, physics_buffer_desc
    use constituents,       only: pcnst, cnst_get_ind, cnst_is_convtran1
+   use tracers,            only: tracers_is_passive
    use error_messages,     only: alloc_err
    use physconst,          only: spec_class_aerosol, spec_class_gas
    !----------------------------------------------------------------------------
@@ -947,6 +948,10 @@ subroutine zm_conv_tend_2( state,  ptend,  ztodt, pbuf, mu, eu, du, md, ed, dp, 
 
    lq(:) = .FALSE.
    lq(:) = .not. cnst_is_convtran1(:)
+   ! test tracers that the parameterized transport leaves alone
+   do m = 1, pcnst
+      if (tracers_is_passive(m)) lq(m) = .false.
+   end do
    call physics_ptend_init(ptend, state%psetcols, 'zm_transport_tracer_2', lq=lq )
 
    ! Associate pointers with physics buffer fields

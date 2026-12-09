@@ -638,6 +638,7 @@ subroutine gw_tend(state, sgh, pbuf, dt, ptend, cam_in)
   !-----------------------------------------------------------------------
   use physics_types,  only: physics_state_copy, set_dry_to_wet
   use constituents,   only: cnst_type
+  use tracers,        only: tracers_is_passive
   use co2_cycle,      only: co2_cycle_set_cnst_type
   use physics_buffer, only: physics_buffer_desc, pbuf_get_field
   use camsrfexch, only: cam_in_t
@@ -750,6 +751,7 @@ subroutine gw_tend(state, sgh, pbuf, dt, ptend, cam_in)
 
   ! Which constituents are being affected by diffusion.
   logical  :: lq(pcnst)
+  integer  :: mpassive
 
   ! Contiguous copies of state arrays.
   real(r8) :: dse(state%ncol,pver)
@@ -798,6 +800,10 @@ subroutine gw_tend(state, sgh, pbuf, dt, ptend, cam_in)
   zm = state1%zm(:ncol,:)
 
   lq = .true.
+  ! test tracers that the parameterized transport leaves alone
+  do mpassive = 1, pcnst
+     if (tracers_is_passive(mpassive)) lq(mpassive) = .false.
+  end do
   call physics_ptend_init(ptend, state1%psetcols, "Grav_wave_drag", &
        ls=.true., lu=.true., lv=.true., lq=lq)
 

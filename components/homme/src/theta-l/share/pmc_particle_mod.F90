@@ -39,7 +39,11 @@ module pmc_particle_mod
   !
   ! Every particle remembers where it started. The distance from there, on the sphere and
   ! in pressure, is printed with the statistics: in a prescribed flow that returns all air
-  ! to its starting point this is the error of the path.
+  ! to its starting point this is the error of the path. In the prescribed flow of the
+  ! transport test dcmip2012_test1_3a_conv of the standalone model the path of the air is
+  ! known at all times: there the distance of the particles from it is printed too, and
+  ! the error of the four tracers of the test when every particle carries the initial
+  ! values of its starting point (exact_statistics).
   !
   ! No horizontal OpenMP threading. Particles that leave the elements of this MPI task
   ! are sent to the task that owns the element they enter.
@@ -53,7 +57,7 @@ module pmc_particle_mod
   !
   use bndry_mod,          only: bndry_exchangev
   use control_mod,        only: pmc_nc, pmc_npart, pmc_stat_freq, pmc_transport, pmc_ref, &
-       pmc_out_freq, pmc_ret_cmax, pmc_order, use_moisture
+       pmc_out_freq, pmc_ret_cmax, pmc_order, use_moisture, test_case, prescribed_wind
   use derivative_mod,     only: subcell_integration
   use dimensions_mod,     only: np, nlev, nelemd, nelem, ne, qsize
   use edge_mod,           only: edge_g, edgevpack_nlyr
@@ -66,6 +70,10 @@ module pmc_particle_mod
   use quadrature_mod,     only: gausslobatto, quadrature_t
   use subcell_mass_flux_mod, only: smf_flux, smf_mom, smf_mass0, smf_dg_halo, &
        smf_grad0, smf_grad1, smf_gradient
+#if !defined(CAM) && !defined(SCREAM)
+  use dcmip2012_test1_conv_mod, only: test1_conv_period, test1_conv_exact_path, &
+       test1_conv_exact_tracers
+#endif
 
   implicit none
   private
@@ -110,6 +118,7 @@ module pmc_particle_mod
   real (kind=real_kind) :: gp(np)
   real (kind=real_kind), allocatable :: disp(:,:,:,:,:)
   real (kind=real_kind) :: cnum = 0     ! particles per unit air mass
+  real (kind=real_kind) :: ptop = 0     ! pressure at the top of the model (Pa)
   logical :: started = .false.
   ! pmc_dp_adjust = 2 or 4: the layers of an element after the physics has changed the water
   ! vapour of each layer, before the model puts them back on the reference levels
@@ -133,14 +142,14 @@ module pmc_particle_mod
 
 contains
 
-  subroutine pmc_step(elem, hybrid, n0, nt, dt, nets, nete)
+  subroutine pmc_step(elem, hybrid, n0, nt, dt, nets, nete, ptop_in)
     ! call at the end of a dynamics step of length dt, after smf_step_end; n0 and nt are
-    ! the time levels at its start and end
+    ! the time levels at its start and end, ptop_in the pressure at the top of the model
 
     type (element_t), intent(in) :: elem(:)
     type (hybrid_t),  intent(in) :: hybrid
     integer,          intent(in) :: n0, nt, nets, nete
-    real (kind=real_kind), intent(in) :: dt
+    real (kind=real_kind), intent(in) :: dt, ptop_in
 
     type (quadrature_t) :: gll
     real (kind=real_kind) :: vm(np,np,2), one(np,np)
@@ -156,6 +165,7 @@ contains
     due = .false.
     if (pmc_stat_freq > 0) due = (mod(nstep, pmc_stat_freq) == 0)
     if (.not. started) then
+       ptop = ptop_in
        ! the control with interpolated winds is defined with the uniform air mass of the
        ! first-order velocity
        if (pmc_transport == 2) pmc_order = 1
@@ -228,6 +238,10 @@ contains
        if (mod(nstep, pmc_stat_freq) == 0) then
           if (pmc_transport == 3) call pair_statistics(hybrid)
           call return_statistics(hybrid)
+#if !defined(CAM) && !defined(SCREAM)
+          if (prescribed_wind == 1 .and. test_case(1:18) == 'dcmip2012_test1_3a') &
+               call exact_statistics(hybrid, nstep*dt)
+#endif
        end if
     end if
   end subroutine pmc_step
@@ -1960,6 +1974,209 @@ contains
        end do
     end if
   end subroutine return_statistics
+
+
+#if !defined(CAM) && !defined(SCREAM)
+  subroutine exact_statistics(hybrid, time)
+    ! In the prescribed flow of the transport test 3a the air that started at a point is
+    ! at a known place at every time (test1_conv_exact_path). Printed here:
+    !
+    ! pmc exact: for a sample of the particles, the distance on the sphere (km) and in
+    !   pressure (hPa) between the particle and the place where the air of its starting
+    !   point is now. Particles that started below pmc_ret_cmax only, as for pmc return.
+    !
+    ! pmc tracer: every particle carries the initial values of the four tracers of the
+    !   test at its starting point. Their error is the difference from the exact solution
+    !   at the place and time of the particle. For the sample of all particles: the l2
+    !   norm of the error over that of the exact values, and the largest error over the
+    !   largest exact value, as test1_conv_print_results gives them for the tracers of
+    !   the model. The layers have equal weights, as there.
+    !
+    ! pmc cells: when the flow has returned, for all particles (not for the pairs), with
+    !   S the sum of the carried values in a cell and layer, E the sum of the exact
+    !   values, N the number of particles and L its expectation: the same norms of the
+    !   error (S - E)/N of the mean mixing ratio of the cell, the l2 norm of the error
+    !   S/L - E/N of the tracer mass per unit air mass, which has the sampling noise of
+    !   the number, and of E/L - E/N, which has the sampling noise alone.
+    !
+    ! Particles moved by the fluxes and by the interpolated wind are counted apart.
+
+    type (hybrid_t),       intent(in) :: hybrid
+    real (kind=real_kind), intent(in) :: time
+
+    integer, parameter :: nq = 4, nbin = 500, nsample = 300000
+    real (kind=real_kind) :: loc(7+nbin,2), glob(7+nbin,2), lmax(3,2), gmax(3,2)
+    real (kind=real_kind) :: tloc(2*nq+1,2), tglob(2*nq+1,2), tlmax(2*nq,2), tgmax(2*nq,2)
+    real (kind=real_kind) :: cloc(4*nq+1), cglob(4*nq+1), clmax(2*nq), cgmax(2*nq)
+    real (kind=real_kind), allocatable :: csum(:,:,:,:,:), esum(:,:,:,:,:)
+    integer, allocatable :: cnt(:,:,:,:)
+    real (kind=real_kind) :: r(3), rx(3), px, pnow, above, d, d0, dp, qc(nq), qe(nq), w, lam
+    real (kind=real_kind) :: total, period, q(2), acc, em(nq), ec(nq), en(nq), ex(nq)
+    integer :: p, m, b, ierr, iq, stride, ie, i, j, k
+    logical :: returned, cells
+    character(len=6) :: how(2) = (/ 'fluxes', 'wind  ' /)
+
+    period = test1_conv_period()
+    returned = abs(time - period) < 1.0e-6_real_kind*period
+    cells = returned .and. pmc_transport /= 3
+    if (pmc_transport == 3) then
+       total = real(nelem, real_kind)*nlev*npts
+    else
+       total = pmc_npart*real(nelem, real_kind)*pmc_nc*pmc_nc*nlev
+    end if
+    stride = max(1, nint(total/nsample))
+    if (cells) then
+       allocate(csum(nq,pmc_nc,pmc_nc,nlev,nelemd), esum(nq,pmc_nc,pmc_nc,nlev,nelemd), &
+            cnt(pmc_nc,pmc_nc,nlev,nelemd))
+       csum = 0
+       esum = 0
+       cnt = 0
+    end if
+
+    loc = 0
+    lmax = 0
+    tloc = 0
+    tlmax = 0
+    do p = 1, npart
+       if (.not. cells .and. &
+            mod(nint(mod(abs(p_id(p)), 1.0e9_real_kind)), stride) /= 0) cycle
+       if (pmc_transport == 2 .or. (pmc_transport == 3 .and. p_id(p) < 0)) then
+          m = 2
+       else
+          m = 1
+       end if
+       ie = p_ie(p)
+       i = p_i(p)
+       j = p_j(p)
+       k = p_k(p)
+       call position(p, r)
+       above = sum(mass_end(i,j,1:k-1,ie))
+       pnow = ptop + (above + p_s(p)*mass_end(i,j,k,ie))/area(i,j,ie)
+       ! the values that the particle carries, and the exact ones where it is now
+       call test1_conv_exact_tracers(test_case, 0.0_real_kind, p_r0(:,p), ptop + p_c0(p), qc)
+       if (returned) then
+          call test1_conv_exact_tracers(test_case, 0.0_real_kind, r, pnow, qe)
+       else
+          call test1_conv_exact_tracers(test_case, time, r, pnow, qe)
+       end if
+       if (cells) then
+          csum(:,i,j,k,ie) = csum(:,i,j,k,ie) + qc
+          esum(:,i,j,k,ie) = esum(:,i,j,k,ie) + qe
+          cnt(i,j,k,ie) = cnt(i,j,k,ie) + 1
+          if (mod(nint(mod(abs(p_id(p)), 1.0e9_real_kind)), stride) /= 0) cycle
+       end if
+       ! equal weights of the layers: the number in a layer is as its air mass
+       w = 1
+       if (pmc_transport /= 3) w = area(i,j,ie)/mass_end(i,j,k,ie)*(1.0e5_real_kind/nlev)
+       tloc(1:nq,m) = tloc(1:nq,m) + w*(qc - qe)**2
+       tloc(nq+1:2*nq,m) = tloc(nq+1:2*nq,m) + w*qe**2
+       tloc(2*nq+1,m) = tloc(2*nq+1,m) + 1
+       tlmax(1:nq,m) = max(tlmax(1:nq,m), abs(qc - qe))
+       tlmax(nq+1:2*nq,m) = max(tlmax(nq+1:2*nq,m), abs(qe))
+
+       if (p_c0(p) > pmc_ret_cmax) cycle
+       ! where the air of the starting point is now
+       rx = p_r0(:,p)
+       px = ptop + p_c0(p)
+       call test1_conv_exact_path(test_case, 0.0_real_kind, time, rx, px)
+       d = 2*asin(min(1.0_real_kind, sqrt(sum((r - rx)**2))/2))*rearth/1000
+       dp = (pnow - px)/100
+       ! the distance of that place from the starting point: when the flow has returned
+       ! this is the error of the exact path itself
+       d0 = 2*asin(min(1.0_real_kind, sqrt(sum((rx - p_r0(:,p))**2))/2))*rearth/1000
+       loc(1,m) = loc(1,m) + 1
+       loc(2,m) = loc(2,m) + d
+       loc(3,m) = loc(3,m) + d*d
+       loc(4,m) = loc(4,m) + abs(dp)
+       loc(5,m) = loc(5,m) + dp*dp
+       loc(6,m) = loc(6,m) + dp
+       loc(7,m) = loc(7,m) + d0
+       lmax(1,m) = max(lmax(1,m), d)
+       lmax(2,m) = max(lmax(2,m), abs(dp))
+       lmax(3,m) = max(lmax(3,m), d0)
+       b = int((log10(max(d, 1e-5_real_kind)) + 5)*(nbin/10)) + 1
+       b = min(nbin, max(1, b))
+       loc(7+b,m) = loc(7+b,m) + 1
+    end do
+    call MPI_Allreduce(loc, glob, size(loc), MPIreal_t, MPI_SUM, hybrid%par%comm, ierr)
+    call MPI_Allreduce(lmax, gmax, size(lmax), MPIreal_t, MPI_MAX, hybrid%par%comm, ierr)
+    call MPI_Allreduce(tloc, tglob, size(tloc), MPIreal_t, MPI_SUM, hybrid%par%comm, ierr)
+    call MPI_Allreduce(tlmax, tgmax, size(tlmax), MPIreal_t, MPI_MAX, hybrid%par%comm, ierr)
+
+    if (cells) then
+       ! cloc: for each tracer the sums of the squares of (S-E)/N, S/L-E/N, E/L-E/N and
+       ! E/N with the areas of the cells as weights, then the number of cells
+       cloc = 0
+       clmax = 0
+       do ie = 1, nelemd
+          do k = 1, nlev
+             do j = 1, pmc_nc
+                do i = 1, pmc_nc
+                   if (cnt(i,j,k,ie) == 0) cycle
+                   lam = cnum*mass_end(i,j,k,ie)
+                   ex = esum(:,i,j,k,ie)/cnt(i,j,k,ie)
+                   em = (csum(:,i,j,k,ie) - esum(:,i,j,k,ie))/cnt(i,j,k,ie)
+                   ec = csum(:,i,j,k,ie)/lam - ex
+                   en = esum(:,i,j,k,ie)/lam - ex
+                   w = area(i,j,ie)
+                   cloc(1:nq) = cloc(1:nq) + w*em**2
+                   cloc(nq+1:2*nq) = cloc(nq+1:2*nq) + w*ec**2
+                   cloc(2*nq+1:3*nq) = cloc(2*nq+1:3*nq) + w*en**2
+                   cloc(3*nq+1:4*nq) = cloc(3*nq+1:4*nq) + w*ex**2
+                   cloc(4*nq+1) = cloc(4*nq+1) + 1
+                   clmax(1:nq) = max(clmax(1:nq), abs(em))
+                   clmax(nq+1:2*nq) = max(clmax(nq+1:2*nq), abs(ex))
+                end do
+             end do
+          end do
+       end do
+       call MPI_Allreduce(cloc, cglob, size(cloc), MPIreal_t, MPI_SUM, hybrid%par%comm, ierr)
+       call MPI_Allreduce(clmax, cgmax, size(clmax), MPIreal_t, MPI_MAX, hybrid%par%comm, ierr)
+       deallocate(csum, esum, cnt)
+    end if
+
+    if (hybrid%masterthread) then
+       do m = 1, 2
+          if (tglob(2*nq+1,m) <= 0) cycle
+          if (glob(1,m) > 0) then
+             ! median and 95th percentile of the distance from the histogram
+             q = 0
+             acc = 0
+             iq = 1
+             do b = 1, nbin
+                acc = acc + glob(7+b,m)
+                do while (iq <= 2)
+                   if (acc < merge(0.5_real_kind, 0.95_real_kind, iq == 1)*glob(1,m)) exit
+                   q(iq) = 10.0_real_kind**(-5 + (b - 0.5_real_kind)*10/nbin)
+                   iq = iq + 1
+                end do
+             end do
+             write(iulog,'(a,a,a,i7,f9.4,f14.0,5es11.3,4es11.3,2es11.3)') 'pmc exact: ', &
+                  how(m), ' step, days, particles, distance from the exact path (km) mean,'// &
+                  ' rms, median, 95%, max, pressure difference (hPa) mean abs, rms, max abs,'// &
+                  ' mean, exact path from its start (km) mean, max:', nstep, time/86400, &
+                  glob(1,m), glob(2,m)/glob(1,m), sqrt(glob(3,m)/glob(1,m)), q, gmax(1,m), &
+                  glob(4,m)/glob(1,m), sqrt(glob(5,m)/glob(1,m)), gmax(2,m), &
+                  glob(6,m)/glob(1,m), glob(7,m)/glob(1,m), gmax(3,m)
+          end if
+          write(iulog,'(a,a,a,i7,f9.4,f14.0,8es11.3)') 'pmc tracer: ', how(m), &
+               ' step, days, particles, for each of the 4 tracers the l2 and the linf norm'// &
+               ' of the error of the carried values:', nstep, time/86400, tglob(2*nq+1,m), &
+               (sqrt(tglob(iq,m)/tglob(nq+iq,m)), tgmax(iq,m)/tgmax(nq+iq,m), iq = 1, nq)
+       end do
+       if (cells) then
+          m = merge(2, 1, pmc_transport == 2)
+          write(iulog,'(a,a,a,i7,f9.4,f14.0,16es11.3)') 'pmc cells: ', how(m), &
+               ' step, days, cells with particles, for each of the 4 tracers the l2 and'// &
+               ' the linf norm of the error of the cell mean, the l2 norm of the error of'// &
+               ' the mass per unit air mass, and of the sampling noise alone:', nstep, &
+               time/86400, cglob(4*nq+1), (sqrt(cglob(iq)/cglob(3*nq+iq)), &
+               cgmax(iq)/cgmax(nq+iq), sqrt(cglob(nq+iq)/cglob(3*nq+iq)), &
+               sqrt(cglob(2*nq+iq)/cglob(3*nq+iq)), iq = 1, nq)
+       end if
+    end if
+  end subroutine exact_statistics
+#endif
 
 
   subroutine write_cells(elem)

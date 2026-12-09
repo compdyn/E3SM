@@ -159,7 +159,7 @@ contains
           ! discrete continuity equation with the prescribed wind
           call pmc_kinematic_dp3d(elem,deriv,hybrid,dt,n0,nm1,np1,nets,nete,eta_ave_w)
           call smf_step_end(elem,hybrid,np1,dt,nets,nete)
-          call pmc_step(elem,hybrid,n0,np1,dt,nets,nete)
+          call pmc_step(elem,hybrid,n0,np1,dt,nets,nete,hvcoord%hyai(1)*hvcoord%ps0)
        endif
        call t_stopf('prim_advance_exp')
        return
@@ -518,7 +518,7 @@ contains
     if (pmc_nc > 0) then
        call smf_step_end(elem,hybrid,np1,dt,nets,nete)
        ! and move the test particles with them (no-op unless pmc_npart > 0)
-       call pmc_step(elem,hybrid,n0,np1,dt,nets,nete)
+       call pmc_step(elem,hybrid,n0,np1,dt,nets,nete,hvcoord%hyai(1)*hvcoord%ps0)
     endif
 
 

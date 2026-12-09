@@ -58,9 +58,16 @@ module tracers
   public tracers_init                      ! initialize history fields, datasets
   public tracers_timestep_tend             ! calculate tendencies
   public tracers_timestep_init             ! interpolate dataset for constituent each timestep
+  public tracers_is_passive                ! true if parameterized transport leaves the constituent alone
 
 ! Data from namelist variables
   logical, public :: tracers_flag  = .false.     ! true => turn on test tracer code, namelist variable
+  ! Test of the transport, namelist variable. True => the uniform test tracers (TT_UN,
+  ! TT_UN1, ...) start with a uniform mixing ratio per unit dry air instead of per unit
+  ! moist air, and the first five test tracers (the names without a number) are left
+  ! alone by the parameterized transport (deep convection, CLUBB, gravity waves), so that
+  ! only the dynamical core and its coupling to the physics change them.
+  logical, public :: tracers_passive = .false.
 
 ! Private module data
 
@@ -111,6 +118,24 @@ subroutine tracers_register
    end if
 
 end subroutine tracers_register
+!======================================================================
+
+function tracers_is_passive(m)
+!-----------------------------------------------------------------------
+!
+! Purpose: return true if constituent m is a test tracer that the parameterized
+!          transport must leave alone (tracers_passive)
+!
+!-----------------------------------------------------------------------
+
+  integer, intent(in) :: m                 ! constituent index
+  logical :: tracers_is_passive            ! return value
+
+  tracers_is_passive = tracers_flag .and. tracers_passive .and. &
+       m >= ixtrct .and. m < ixtrct + 5
+
+end function tracers_is_passive
+
 !======================================================================
 
 function tracers_implements_cnst(name)

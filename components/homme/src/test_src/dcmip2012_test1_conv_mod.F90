@@ -25,6 +25,8 @@ module dcmip2012_test1_conv_mod
   real(rt), parameter :: zero = 0.d0, one = 1.d0, two = 2.d0
 
   public :: test1_conv_advection, test1_conv_print_results
+  ! the exact solution of test 3a at any point and time, for Lagrangian particles
+  public :: test1_conv_period, test1_conv_exact_path, test1_conv_exact_tracers
 
 contains
 
@@ -467,9 +469,107 @@ contains
     end select
   end subroutine test1_conv_advection
 
+  function test1_conv_period() result(t)
+    ! the time after which the flow has returned all air to its starting point (s)
+    real(rt) :: t
+
+    t = tau
+  end function test1_conv_period
+
+  subroutine exact_velocity_3a(time, r, p, rdot, pdot)
+    ! The analytic flow of test 3a (no topography) at a point: the velocity of the
+    ! position r on the unit sphere (1/s) and of the pressure p (Pa/s). The constants are
+    ! those of test1_conv_advection_orography.
+
+    real(rt), intent(in)  :: time, r(3), p
+    real(rt), intent(out) :: rdot(3), pdot
+
+    real(rt), parameter :: ztop_t = 2000.d0, lon_offset = 0.5d0*pi, bs_a = 1.0d0
+
+    real(rt) :: rn(3), lon, lat, z, ztaper, ptop_t, ptop, u, v, w, cl, sl, cf, sf
+
+    rn = r/sqrt(sum(r*r))
+    lat = asin(max(-one, min(one, rn(3))))
+    lon = atan2(rn(2), rn(1))
+    z = H*log(p0/p)
+    if (z <= 0) then
+       ztaper = 0
+    elseif (z >= ztop_t) then
+       ztaper = 1
+    else
+       ztaper = (1 + cos(pi*(1 + z/ztop_t)))/2
+    end if
+    ptop_t = p0*exp(-ztop_t/H)
+    ptop = p0*exp(-ztop/H)
+    call get_nondiv3d_uv(bs_a, ptop_t, ptop, ztop_t, ztop, ztaper, &
+         &               time, lon + lon_offset, lat, p, z, u, v, w)
+    cl = cos(lon); sl = sin(lon); cf = cos(lat); sf = sin(lat)
+    ! u times the unit vector to the east plus v times the one to the north
+    rdot(1) = (-sl*u - sf*cl*v)/a
+    rdot(2) = ( cl*u - sf*sl*v)/a
+    rdot(3) = cf*v/a
+    ! w = -omega/(rho g) with rho = p/(Rd T0)
+    pdot = -(g*p/(Rd*T0))*w
+  end subroutine exact_velocity_3a
+
+  subroutine test1_conv_exact_path(test_case, t0, t1, r, p)
+    ! Move a point with the analytic flow of test 3a from time t0 to time t1 (forward or
+    ! backward): r is its position on the unit sphere and p its pressure (Pa). Classical
+    ! fourth-order Runge-Kutta steps of at most 600 s; the error over the 12 days of the
+    ! test is below a metre.
+
+    character(len=*), intent(in) :: test_case
+    real(rt), intent(in)    :: t0, t1
+    real(rt), intent(inout) :: r(3), p
+
+    real(rt), parameter :: hmax = 600.d0
+
+    real(rt) :: h, t, k1(3), k2(3), k3(3), k4(3), l1, l2, l3, l4
+    integer :: n, i
+
+    if (test_case(1:18) /= 'dcmip2012_test1_3a') &
+         call abortmp('test1_conv_exact_path: only for dcmip2012_test1_3a_conv')
+    if (t1 == t0) return
+    n = max(1, ceiling(abs(t1 - t0)/hmax))
+    h = (t1 - t0)/n
+    do i = 1, n
+       t = t0 + (i - 1)*h
+       call exact_velocity_3a(t,       r,          p,          k1, l1)
+       call exact_velocity_3a(t + h/2, r + h/2*k1, p + h/2*l1, k2, l2)
+       call exact_velocity_3a(t + h/2, r + h/2*k2, p + h/2*l2, k3, l3)
+       call exact_velocity_3a(t + h,   r + h*k3,   p + h*l3,   k4, l4)
+       r = r + h/6*(k1 + 2*k2 + 2*k3 + k4)
+       r = r/sqrt(sum(r*r))
+       p = p + h/6*(l1 + 2*l2 + 2*l3 + l4)
+    end do
+  end subroutine test1_conv_exact_path
+
+  subroutine test1_conv_exact_tracers(test_case, time, r, p, q)
+    ! The four tracers of the exact solution of test 3a at a point (r on the unit sphere,
+    ! pressure p in Pa) and time: the initial values at the point that the air came from.
+
+    character(len=*), intent(in) :: test_case
+    real(rt), intent(in)  :: time, r(3), p
+    real(rt), intent(out) :: q(4)
+
+    real(rt) :: r0(3), p0s, lon, lat, pp, z, u, v, w, T, phis, ps, rho, q5(5)
+    logical :: use_w
+
+    r0 = r
+    p0s = p
+    if (time /= zero) call test1_conv_exact_path(test_case, time, zero, r0, p0s)
+    lat = asin(max(-one, min(one, r0(3))))
+    lon = atan2(r0(2), r0(1))
+    if (lon < zero) lon = lon + two*pi
+    ! with hybrid coefficients (p/p0, 0) the test sets the pressure to p
+    call test1_conv_advection(test_case, zero, lon, lat, p0s/p0, zero, pp, z, u, v, w, &
+         use_w, T, phis, ps, rho, q5)
+    q = q5(1:4)
+  end subroutine test1_conv_exact_tracers
+
   subroutine test1_conv_print_results(test_case, elem, tl, hvcoord, par, subnum)
     use element_mod, only: element_t
-    use time_mod, only: timelevel_t
+    use time_mod, only: timelevel_t, tstep
     use hybvcoord_mod, only: hvcoord_t
     use parallel_mod, only: parallel_t, pmax_1d
     use dimensions_mod, only: nelemd, nlev, qsize, np
@@ -486,12 +586,17 @@ contains
     integer, intent(in) :: subnum
 
     real(rt) :: q(np,np,5), lon, lat, z, p, phis, u, v, w, T, phis_ps, ps, rho, time, &
-         hya, hyb, a, b, reldif, linf_num(qsize), linf_den(qsize)
+         hya, hyb, a, b, reldif, linf_num(qsize), linf_den(qsize), now, r(3), q4(4)
     integer :: ie, k, iq, i, j
-    logical :: use_w
+    logical :: use_w, midway
 
     ! Set time to 0 to get the initial conditions.
     time = 0._rt
+    ! When a run of test 3a ends at a time at which the flow has not returned, compare
+    ! with the exact solution at that time instead (test1_conv_exact_tracers).
+    now = tl%nstep*tstep
+    midway = subnum == 1 .and. test_case(1:18) == 'dcmip2012_test1_3a' .and. &
+         abs(now/tau - nint(now/tau)) > 1.d-9
 
     linf_num = 0
     linf_den = 0
@@ -515,8 +620,15 @@ contains
                 lat = elem(ie)%spherep(i,j)%lat
                 select case(subnum)
                 case (1)
-                   call test1_conv_advection( &
-                        test_case,time,lon,lat,hya,hyb,p,z,u,v,w,use_w,T,phis,ps,rho,q(i,j,:))
+                   if (midway) then
+                      r = (/ cos(lat)*cos(lon), cos(lat)*sin(lon), sin(lat) /)
+                      ! test 3a has no topography: the surface pressure is p0
+                      call test1_conv_exact_tracers(test_case, now, r, (hya + hyb)*p0, q4)
+                      q(i,j,1:4) = q4
+                   else
+                      call test1_conv_advection( &
+                           test_case,time,lon,lat,hya,hyb,p,z,u,v,w,use_w,T,phis,ps,rho,q(i,j,:))
+                   end if
                 end select
              end do
           end do
@@ -541,6 +653,8 @@ contains
     end do
     
     if (par%masterproc) then
+       if (midway) write(iulog, '(a,f10.4)') &
+            'test1_conv> against the exact solution at day', now/86400
        write(iulog, '(a)') &
             'test1_conv>                          l2                    linf'
        do iq = 1,qsize

@@ -5025,6 +5025,17 @@ total number requested by the -nadv option.
 Default: set by configure
 </entry>
 
+<entry id="tracers_passive" type="logical" category="test_tracers"
+       group="cam_inparm" valid_values="" >
+Test of the tracer and particle transport. If true, the uniform test tracers
+(TT_UN, TT_UN1, ...) start with a uniform mixing ratio per unit dry air instead
+of per unit moist air, and the first five test tracers (TT_LW, TT_MD, TT_HI,
+TTRMD, TT_UN) are left alone by the parameterized transport (deep convection,
+CLUBB, gravity waves), so that only the dynamical core and its coupling to the
+physics change them. Needs the test tracers (configure option '-nadv_tt N').
+Default: FALSE
+</entry>
+
 <entry id="aoa_tracers_flag" type="logical" category="test_tracers"
        group="aoa_tracers_nl" valid_values="" >
 If true age of air tracers are included.  This variable should not be set

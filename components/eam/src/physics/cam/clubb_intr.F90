@@ -630,6 +630,7 @@ end subroutine clubb_init_cnst
     use array_index,            only: iisclr_rt, iisclr_thl, iisclr_CO2, &    ! [kg/kg]/[K]/[1e6 mol/mol]
                                       iiedsclr_rt, iiedsclr_thl, iiedsclr_CO2 ! "    "
     use constituents,           only: cnst_get_ind
+    use tracers,                only: tracers_is_passive
     use phys_control,           only: phys_getopts
 
     use parameters_tunable,     only: params_list
@@ -728,6 +729,14 @@ end subroutine clubb_init_cnst
        lq(ixnumliq) = .false.
        edsclr_dim = edsclr_dim-1
     endif
+
+    ! test tracers that the parameterized transport leaves alone
+    do m = 1, pcnst
+       if (tracers_is_passive(m) .and. lq(m)) then
+          lq(m) = .false.
+          edsclr_dim = edsclr_dim-1
+       end if
+    end do
 
     ! ----------------------------------------------------------------- !
     ! Set the debug level.  Level 2 has additional computational expense since
