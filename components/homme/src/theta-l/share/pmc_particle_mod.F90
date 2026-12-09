@@ -60,7 +60,8 @@ module pmc_particle_mod
        MPI_STATUS_SIZE
   use physical_constants, only: scale_factor_inv, rearth, dd_pi
   use quadrature_mod,     only: gausslobatto, quadrature_t
-  use subcell_mass_flux_mod, only: smf_flux, smf_mom, smf_mass0, smf_dg_halo
+  use subcell_mass_flux_mod, only: smf_flux, smf_mom, smf_mass0, smf_dg_halo, &
+       smf_grad0, smf_grad1, smf_gradient
 
   implicit none
   private
@@ -95,6 +96,8 @@ module pmc_particle_mod
   type (sendbuf_t), allocatable :: sbuf(:)
 
   real (kind=real_kind), allocatable :: mass_end(:,:,:,:)  ! cell masses, end of last step
+  ! pmc_order = 3: gradients of the air mass over the cells, end of last step
+  real (kind=real_kind), allocatable :: grad_end(:,:,:,:,:)
   real (kind=real_kind), allocatable :: refmass(:,:,:,:)   ! reference air mass of the cells
   real (kind=real_kind), allocatable :: area(:,:,:)        ! cell areas on the unit sphere
   real (kind=real_kind), allocatable :: xyz(:,:,:,:)       ! GLL nodes on the unit sphere
@@ -145,7 +148,9 @@ contains
     if (pmc_stat_freq > 0) due = (mod(nstep, pmc_stat_freq) == 0)
     if (.not. started) then
        allocate(mass_end(pmc_nc,pmc_nc,nlev,nelemd), refmass(pmc_nc,pmc_nc,nlev,nelemd), &
-            area(pmc_nc,pmc_nc,nelemd), xyz(3,np,np,nelemd))
+            area(pmc_nc,pmc_nc,nelemd), xyz(3,np,np,nelemd), &
+            grad_end(pmc_nc,pmc_nc,2,nlev,nelemd))
+       grad_end = 0
        gll = gausslobatto(np)
        gp = gll%points
        deallocate(gll%points, gll%weights)
@@ -202,6 +207,7 @@ contains
           mass_end(:,:,k,ie) = subcell_integration(elem(ie)%state%dp3d(:,:,k,nt), np, &
                pmc_nc, elem(ie)%metdet)
        end do
+       if (pmc_order == 3) grad_end(:,:,:,:,ie) = smf_grad1(:,:,:,:,ie)
     end do
     nstep = nstep + 1
     if (pmc_stat_freq > 0) then
@@ -220,20 +226,24 @@ contains
     type (element_t), intent(in) :: elem(:)
     integer,          intent(in) :: nt
 
-    real (kind=real_kind), allocatable :: mnew(:,:,:,:)
+    real (kind=real_kind), allocatable :: mnew(:,:,:,:), gnew(:,:,:,:,:)
     integer :: ie, k
 
     if (.not. started) return
-    allocate(mnew(pmc_nc,pmc_nc,nlev,nelemd))
+    allocate(mnew(pmc_nc,pmc_nc,nlev,nelemd), gnew(pmc_nc,pmc_nc,2,nlev,nelemd))
+    gnew = 0
     do ie = 1, nelemd
        do k = 1, nlev
           mnew(:,:,k,ie) = subcell_integration(elem(ie)%state%dp3d(:,:,k,nt), np, &
                pmc_nc, elem(ie)%metdet)
+          if (pmc_order == 3) call smf_gradient(elem(ie)%state%dp3d(:,:,k,nt), &
+               elem(ie)%metdet, gnew(:,:,:,k,ie))
        end do
     end do
-    call rebin(mnew)
+    call rebin(mnew, gnew)
     mass_end = mnew
-    deallocate(mnew)
+    grad_end = gnew
+    deallocate(mnew, gnew)
   end subroutine pmc_remap
 
 
@@ -379,7 +389,7 @@ contains
 
     type (hybrid_t), intent(in) :: hybrid
 
-    real (kind=real_kind) :: mloc, mglob, lam, u(3)
+    real (kind=real_kind) :: mloc, mglob, lam, u(3), v, rho, rmax
     integer :: ie, i, j, k, n, m, ierr, nseed
     integer, allocatable :: seed(:)
 
@@ -405,6 +415,19 @@ contains
                 call reserve(npart + n)
                 do m = 1, n
                    call random_number(u)
+                   if (pmc_order == 3) then
+                      ! distributed as the linear air mass of the cell (smf_gradient)
+                      rmax = smf_mass0(i,j,k,ie) + (abs(smf_grad0(i,j,1,k,ie)) &
+                           + abs(smf_grad0(i,j,2,k,ie)))/2
+                      do
+                         rho = smf_mass0(i,j,k,ie) &
+                              + smf_grad0(i,j,1,k,ie)*(u(1) - 0.5_real_kind) &
+                              + smf_grad0(i,j,2,k,ie)*(u(2) - 0.5_real_kind)
+                         call random_number(v)
+                         if (v*rmax <= rho) exit
+                         call random_number(u)
+                      end do
+                   end if
                    npart = npart + 1
                    p_ie(npart) = ie
                    p_i(npart) = i
@@ -533,11 +556,11 @@ contains
   end subroutine reserve
 
 
-  subroutine rebin(mnew)
+  subroutine rebin(mnew, gnew)
     ! new layers for the particles of the cell columns whose layer masses mnew differ from
     ! those at the end of the last step: keep the place in the cumulative mass of the column
 
-    real (kind=real_kind), intent(in) :: mnew(:,:,:,:)
+    real (kind=real_kind), intent(in) :: mnew(:,:,:,:), gnew(:,:,:,:,:)
 
     real (kind=real_kind), allocatable :: co(:,:,:,:), cn(:,:,:,:)
     logical :: changed(nelemd)
@@ -548,6 +571,10 @@ contains
        changed(ie) = any(mass_end(:,:,:,ie) /= mnew(:,:,:,ie))
     end do
     if (.not. any(changed)) return
+    if (pmc_order == 3) then
+       call rebin_rho(mnew, gnew, changed)
+       return
+    end if
 
     allocate(co(0:nlev,pmc_nc,pmc_nc,nelemd), cn(0:nlev,pmc_nc,pmc_nc,nelemd))
     co(0,:,:,:) = 0
@@ -581,6 +608,62 @@ contains
     end do
     deallocate(co, cn)
   end subroutine rebin
+
+
+  subroutine rebin_rho(mnew, gnew, changed)
+    ! rebin for pmc_order = 3: the air mass above the particle is that at its own place
+    ! (x,y) in the cell, with the linear fits of the layers before and after the remap
+
+    real (kind=real_kind), intent(in) :: mnew(:,:,:,:), gnew(:,:,:,:,:)
+    logical,               intent(in) :: changed(:)
+
+    ! cumulative sums over the layers of the three coefficients of the fits
+    real (kind=real_kind), allocatable :: co(:,:,:,:,:), cn(:,:,:,:,:)
+    real (kind=real_kind) :: w(3), c, ro, rn
+    integer :: ie, i, j, k, p
+
+    allocate(co(3,0:nlev,pmc_nc,pmc_nc,nelemd), cn(3,0:nlev,pmc_nc,pmc_nc,nelemd))
+    co(:,0,:,:,:) = 0
+    cn(:,0,:,:,:) = 0
+    do ie = 1, nelemd
+       if (.not. changed(ie)) cycle
+       do k = 1, nlev
+          co(1,k,:,:,ie) = co(1,k-1,:,:,ie) + mass_end(:,:,k,ie)
+          co(2,k,:,:,ie) = co(2,k-1,:,:,ie) + grad_end(:,:,1,k,ie)
+          co(3,k,:,:,ie) = co(3,k-1,:,:,ie) + grad_end(:,:,2,k,ie)
+          cn(1,k,:,:,ie) = cn(1,k-1,:,:,ie) + mnew(:,:,k,ie)
+          cn(2,k,:,:,ie) = cn(2,k-1,:,:,ie) + gnew(:,:,1,k,ie)
+          cn(3,k,:,:,ie) = cn(3,k-1,:,:,ie) + gnew(:,:,2,k,ie)
+       end do
+    end do
+
+    do p = 1, npart
+       ie = p_ie(p)
+       if (.not. changed(ie)) cycle
+       i = p_i(p)
+       j = p_j(p)
+       k = p_k(p)
+       w(1) = 1
+       w(2) = p_x(p) - 0.5_real_kind
+       w(3) = p_y(p) - 0.5_real_kind
+       ro = sum(w*(co(:,k,i,j,ie) - co(:,k-1,i,j,ie)))
+       ! a remap keeps the column mass, to rounding
+       c = (sum(w*co(:,k-1,i,j,ie)) + p_s(p)*ro) &
+            *(sum(w*cn(:,nlev,i,j,ie))/sum(w*co(:,nlev,i,j,ie)))
+       do while (k > 1)
+          if (c >= sum(w*cn(:,k-1,i,j,ie))) exit
+          k = k - 1
+       end do
+       do while (k < nlev)
+          if (c < sum(w*cn(:,k,i,j,ie))) exit
+          k = k + 1
+       end do
+       rn = sum(w*(cn(:,k,i,j,ie) - cn(:,k-1,i,j,ie)))
+       p_k(p) = k
+       p_s(p) = min(1.0_real_kind, max(0.0_real_kind, (c - sum(w*cn(:,k-1,i,j,ie)))/rn))
+    end do
+    deallocate(co, cn)
+  end subroutine rebin_rho
 
 
   subroutine move_all(hybrid)
@@ -648,7 +731,7 @@ contains
        nstuck = nstuck + 1
        return
     end if
-    if (pmc_order == 2) then
+    if (pmc_order >= 2) then
        call move_one_o2(p, dest)
        return
     end if
@@ -789,13 +872,14 @@ contains
     ! is therefore unchanged. In the stretched time sigma, d sigma = d tau/m,
     !   dx/dsigma = f_w (1-x) - f_e x + ((1-x) cw + x ce)(2y-1) + (cn - cs)(x^2-x)
     !   dy/dsigma = f_s (1-y) - f_n y - (ce - cw)(y^2-y) - ((1-y) cs + y cn)(2x-1).
-    ! cell_path_o2 integrates this path in one cell.
+    ! cell_path_o2 integrates this path in one cell. With pmc_order = 3 the air mass is
+    ! not uniform over the cell: see cell_path_rho.
 
     integer, intent(in)  :: p
     integer, intent(out) :: dest
 
     real (kind=real_kind), parameter :: tol = 1e-12_real_kind
-    real (kind=real_kind) :: f(4), c(4), m0, dm, mt, x, y, tau, sig, sig_end
+    real (kind=real_kind) :: f(4), c(4), m0, dm, mt, x, y, tau, sig, sig_end, tau0
     integer :: ie, i, j, k, it, e, nzero
     logical :: fail
 
@@ -818,15 +902,21 @@ contains
        m0 = smf_mass0(i,j,k,ie)
        dm = f(1) + f(2) + f(3) + f(4)
        mt = m0 + tau*dm
-       sig_end = (1 - tau)/mt*log1p_over(dm*(1 - tau)/mt)
-
-       call cell_path_o2(f, c, sig_end, x, y, sig, e, fail)
+       if (pmc_order == 3) then
+          tau0 = tau
+          call cell_path_rho(f, c, m0, dm, smf_grad0(i,j,:,k,ie), &
+               smf_grad1(i,j,:,k,ie) - smf_grad0(i,j,:,k,ie), x, y, tau, e, fail)
+          sig = tau - tau0
+       else
+          sig_end = (1 - tau)/mt*log1p_over(dm*(1 - tau)/mt)
+          call cell_path_o2(f, c, sig_end, x, y, sig, e, fail)
+          if (e /= 0) tau = min(1.0_real_kind, tau + mt*sig*expp_over(dm*sig))
+       end if
        if (fail) nstuck = nstuck + 1
        if (e == 0) then
           tau = 1
           exit
        end if
-       tau = min(1.0_real_kind, tau + mt*sig*expp_over(dm*sig))
        if (sig > 0) then
           nzero = 0
        else
@@ -1028,6 +1118,154 @@ contains
        g = -x
     end select
   end function face_side
+
+
+  subroutine cell_path_rho(f, c, m0, dm, g0, dg, x, y, tau, e, fail)
+    ! As cell_path_o2, for air that is not uniformly distributed over the cell. The air
+    ! mass per unit area of the unit cell is linear in place and in time,
+    !   rho = m0 + tau dm + (g0(1) + tau dg(1)) (x - 1/2) + (g0(2) + tau dg(2)) (y - 1/2),
+    ! with tau the fraction of the step, and the mass flux is that of flux_vel plus
+    ! (-dg(1) (x^2-x)/2, -dg(2) (y^2-y)/2). This term has no normal component on the faces,
+    ! and with it the divergence of the mass flux is minus the change of rho during the
+    ! step at every point of the cell. Particles that are distributed as rho at the start
+    ! of the step are so at every tau. The particle moves with the mass flux divided by
+    ! rho, from (x,y) at tau until tau = 1 or until it leaves the cell through face e.
+
+    real (kind=real_kind), intent(in)    :: f(4), c(4), m0, dm, g0(2), dg(2)
+    real (kind=real_kind), intent(inout) :: x, y, tau
+    integer,               intent(out)   :: e
+    logical,               intent(out)   :: fail
+
+    real (kind=real_kind), parameter :: tol = 1e-12_real_kind, hmax = 0.125_real_kind
+    integer, parameter :: max_sub = 1000, max_try = 200
+    real (kind=real_kind) :: vmax, rmin, h, x1, y1, hlo, xlo, ylo, hhi, xhi, yhi, hm, xm, ym
+    real (kind=real_kind) :: glo, ghi, u, v
+    integer :: sub, try, side, same
+
+    e = 0
+    fail = .false.
+    vmax = max(max(abs(f(4)), abs(f(2))) + max(abs(c(4)), abs(c(2))) + abs(c(3) - c(1))/4 &
+         + abs(dg(1))/8, &
+         max(abs(f(1)), abs(f(3))) + max(abs(c(1)), abs(c(3))) + abs(c(2) - c(4))/4 &
+         + abs(dg(2))/8)
+    ! smallest density in the cell during the step
+    rmin = min(m0 - (abs(g0(1)) + abs(g0(2)))/2, &
+         m0 + dm - (abs(g0(1) + dg(1)) + abs(g0(2) + dg(2)))/2)
+    if (rmin <= 0) then
+       fail = .true.
+       tau = 1
+       return
+    end if
+
+    do sub = 1, max_sub
+       if (tau >= 1 - 1e-14_real_kind) then
+          tau = 1
+          return
+       end if
+       if (x <= 0 .or. x >= 1 .or. y <= 0 .or. y >= 1) then
+          call rho_vel(f, c, m0, dm, g0, dg, x, y, tau, u, v)
+          if (y <= 0 .and. v < 0) e = 1
+          if (x >= 1 .and. u > 0) e = 2
+          if (y >= 1 .and. v > 0) e = 3
+          if (x <= 0 .and. u < 0) e = 4
+          if (e /= 0) return
+       end if
+       h = 1 - tau
+       if (vmax*h > hmax*rmin) h = hmax*rmin/vmax
+       call rk4_rho(f, c, m0, dm, g0, dg, x, y, tau, h, x1, y1)
+       if (in_cell(x1, y1)) then
+          x = x1
+          y = y1
+          tau = tau + h
+          cycle
+       end if
+
+       hlo = 0
+       xlo = x
+       ylo = y
+       hhi = h
+       xhi = x1
+       yhi = y1
+       side = 0
+       same = 0
+       do try = 1, max_try
+          call overshoot(xhi, yhi, e, ghi)
+          if (ghi <= tol) exit
+          glo = face_side(e, xlo, ylo)
+          if (glo >= -tol) then
+             call rho_vel(f, c, m0, dm, g0, dg, xlo, ylo, tau + hlo, u, v)
+             if ((e == 1 .and. v < 0) .or. (e == 2 .and. u > 0) &
+                  .or. (e == 3 .and. v > 0) .or. (e == 4 .and. u < 0)) then
+                hhi = hlo
+                xhi = xlo
+                yhi = ylo
+                exit
+             end if
+          end if
+          hm = hlo + (hhi - hlo)*glo/(glo - ghi)
+          if (same >= 2 .or. hm <= hlo .or. hm >= hhi) then
+             hm = (hlo + hhi)/2
+             same = 0
+          end if
+          if (hm <= hlo .or. hm >= hhi) exit
+          call rk4_rho(f, c, m0, dm, g0, dg, x, y, tau, hm, xm, ym)
+          if (in_cell(xm, ym)) then
+             hlo = hm
+             xlo = xm
+             ylo = ym
+             if (side /= 1) same = 0
+             side = 1
+          else
+             hhi = hm
+             xhi = xm
+             yhi = ym
+             if (side /= 2) same = 0
+             side = 2
+          end if
+          same = same + 1
+       end do
+       if (try > max_try) fail = .true.
+       x = min(1.0_real_kind, max(0.0_real_kind, xhi))
+       y = min(1.0_real_kind, max(0.0_real_kind, yhi))
+       tau = min(1.0_real_kind, tau + hhi)
+       return
+    end do
+    fail = .true.
+    tau = 1
+  end subroutine cell_path_rho
+
+
+  subroutine rk4_rho(f, c, m0, dm, g0, dg, x, y, tau, h, x1, y1)
+    ! one Runge-Kutta step of length h (fraction of the dynamics step) with rho_vel
+
+    real (kind=real_kind), intent(in)  :: f(4), c(4), m0, dm, g0(2), dg(2), x, y, tau, h
+    real (kind=real_kind), intent(out) :: x1, y1
+
+    real (kind=real_kind) :: u(4), v(4)
+
+    call rho_vel(f, c, m0, dm, g0, dg, x, y, tau, u(1), v(1))
+    call rho_vel(f, c, m0, dm, g0, dg, x + h/2*u(1), y + h/2*v(1), tau + h/2, u(2), v(2))
+    call rho_vel(f, c, m0, dm, g0, dg, x + h/2*u(2), y + h/2*v(2), tau + h/2, u(3), v(3))
+    call rho_vel(f, c, m0, dm, g0, dg, x + h*u(3), y + h*v(3), tau + h, u(4), v(4))
+    x1 = x + h/6*(u(1) + 2*u(2) + 2*u(3) + u(4))
+    y1 = y + h/6*(v(1) + 2*v(2) + 2*v(3) + v(4))
+  end subroutine rk4_rho
+
+
+  subroutine rho_vel(f, c, m0, dm, g0, dg, x, y, tau, u, v)
+    ! velocity of cell_path_rho at (x,y) and tau: mass flux over density
+
+    real (kind=real_kind), intent(in)  :: f(4), c(4), m0, dm, g0(2), dg(2), x, y, tau
+    real (kind=real_kind), intent(out) :: u, v
+
+    real (kind=real_kind) :: rho
+
+    call flux_vel(f, c, x, y, u, v)
+    rho = m0 + tau*dm + (g0(1) + tau*dg(1))*(x - 0.5_real_kind) &
+         + (g0(2) + tau*dg(2))*(y - 0.5_real_kind)
+    u = (u - dg(1)*(x*x - x)/2)/rho
+    v = (v - dg(2)*(y*y - y)/2)/rho
+  end subroutine rho_vel
 
 
   subroutine rk4_flux(f, c, x, y, h, x1, y1)

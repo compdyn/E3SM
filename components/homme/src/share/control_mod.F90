@@ -133,7 +133,8 @@ module control_mod
  ! pmc_order:      flux-matched velocity inside a cell. 1: the normal mass flux is uniform
  !                 along each face (velocity linear between opposite faces). 2: the normal
  !                 mass flux varies linearly along each face, with the first moment of the
- !                 dynamical core's own flux profile.
+ !                 dynamical core's own flux profile. 3: as 2, and the air mass is not
+ !                 uniform over the cell but linear, with the first moments of dp3d.
  integer, public :: pmc_order = 1
 
  integer, public :: cubed_sphere_map = -1  ! -1 = chosen at run time

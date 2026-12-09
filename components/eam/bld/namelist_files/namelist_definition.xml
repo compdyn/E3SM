@@ -6761,9 +6761,10 @@ Default: 1e99
 </entry>
 
 <entry id="pmc_order" type="integer" category="se"
-       group="ctl_nl" valid_values="1,2" >
+       group="ctl_nl" valid_values="1,2,3" >
 Flux-matched particle velocity of the PartMC coupling. 1: the normal mass flux is uniform
-along each cell face. 2: it varies linearly along each face.
+along each cell face. 2: it varies linearly along each face. 3: as 2, with an air mass
+that varies linearly over each cell.
 Default: 1
 </entry>
 

@@ -40,7 +40,8 @@ module subcell_mass_flux_mod
   !      elements that share the node. What an element gains at a node comes from the
   !      elements across the edges that meet at the node.
   ! This follows the fluxes that CAM-SE computes for CSLAM (Lauritzen et al., 2017,
-  ! Mon. Wea. Rev. 145, 833-855), with a different rule at element corners (smf_add_dss).
+  ! Mon. Wea. Rev. 145, 833-855). The rule at element corners (smf_add_dss) is written
+  ! for elements with unequal mass weights.
   !
   ! Limits: tstep_type = 5; vertically Lagrangian dynamics; at most four elements at a
   ! node (no regionally refined meshes yet).
@@ -69,10 +70,14 @@ module subcell_mass_flux_mod
   public :: smf_init1, smf_init2, smf_step_begin, smf_step_end
   public :: smf_add_div, smf_add_laplace, smf_save_local, smf_add_dss
   public :: smf_flux, smf_mom, smf_mass0, smf_dg_halo
+  public :: smf_grad0, smf_grad1, smf_gradient
 
   real (kind=real_kind), allocatable :: smf_flux(:,:,:,:,:)  ! (nc,nc,4,nlev,nelemd)
   real (kind=real_kind), allocatable :: smf_mom(:,:,:,:,:)   ! (nc,nc,4,nlev,nelemd)
   real (kind=real_kind), allocatable :: smf_mass0(:,:,:,:)   ! (nc,nc,nlev,nelemd)
+  ! gradients of the linear fit of the air mass over each cell (smf_gradient), at the
+  ! start and at the end of the step: (nc,nc,2,nlev,nelemd)
+  real (kind=real_kind), allocatable :: smf_grad0(:,:,:,:,:), smf_grad1(:,:,:,:,:)
   ! For the moments: the Lagrange polynomials of the GLL points at the cell boundaries
   ! bnd(0:nc,np), their integrals over each cell imat(nc,np), and their integrals times
   ! (t - 1/2) over each cell mmat(nc,np), with t in [0,1] the place in the cell.
@@ -101,16 +106,19 @@ contains
     real (kind=real_kind), parameter :: gw(4) = (/ 0.347854845137453857373d0, &
          0.652145154862546142627d0, 0.652145154862546142627d0, 0.347854845137453857373d0 /)
     type (quadrature_t) :: gll
-    real (kind=real_kind) :: gp(np), l(np), t
-    integer :: c, q
+    real (kind=real_kind) :: gp(np), l(np), t, test(np,np), one(np,np)
+    integer :: c, q, a, b
 
     if (pmc_nc <= 0) return
     allocate(smf_flux(pmc_nc,pmc_nc,4,nlev,nelemd), smf_mass0(pmc_nc,pmc_nc,nlev,nelemd), &
          smf_mom(pmc_nc,pmc_nc,4,nlev,nelemd), &
+         smf_grad0(pmc_nc,pmc_nc,2,nlev,nelemd), smf_grad1(pmc_nc,pmc_nc,2,nlev,nelemd), &
          local(np,np,nlev,nelemd), sp_nbr(2,2,2,nelemd), has_diag(2,2,nelemd))
     smf_flux = 0
     smf_mom = 0
     smf_mass0 = 0
+    smf_grad0 = 0
+    smf_grad1 = 0
     local = 0
     call allocate_subcell_integration_matrix(np, pmc_nc)
 
@@ -131,7 +139,35 @@ contains
           mmat(c,:) = mmat(c,:) + gw(q)/pmc_nc*l*(t - 0.5_real_kind)
        end do
     end do
+
+    ! imat has to be the matrix with which subcell_integration integrates over the cells
+    do b = 1, np
+       do a = 1, np
+          test(a,b) = 1 + gp(a)**3 - 2*gp(b)**2 + gp(a)*gp(b)
+       end do
+    end do
+    one = 1
+    if (maxval(abs(subcell_integration(test, np, pmc_nc, one) &
+         - matmul(imat, matmul(test, transpose(imat))))) > 1e-12_real_kind) &
+         call abortmp('subcell_mass_flux_mod: cell integrals disagree')
   end subroutine smf_init1
+
+
+  subroutine smf_gradient(dp, metdet, g)
+    ! Linear fit of the air mass over each cell. With (x,y) in [0,1]^2 the place in the
+    ! cell, the mass per unit area of the cell is fitted by m + g(1)(x-1/2) + g(2)(y-1/2),
+    ! where m is the cell mass of subcell_integration. The fit has the first moments of
+    ! the polynomial through metdet*dp.
+
+    real (kind=real_kind), intent(in)  :: dp(np,np), metdet(np,np)
+    real (kind=real_kind), intent(out) :: g(pmc_nc,pmc_nc,2)
+
+    real (kind=real_kind) :: p(np,np)
+
+    p = dp*metdet
+    g(:,:,1) = 12*matmul(mmat, matmul(p, transpose(imat)))
+    g(:,:,2) = 12*matmul(imat, matmul(p, transpose(mmat)))
+  end subroutine smf_gradient
 
 
   subroutine lagrange_at(x, gp, l)
@@ -208,6 +244,8 @@ contains
        do k = 1, nlev
           smf_mass0(:,:,k,ie) = subcell_integration(elem(ie)%state%dp3d(:,:,k,nt), np, &
                pmc_nc, elem(ie)%metdet)
+          call smf_gradient(elem(ie)%state%dp3d(:,:,k,nt), elem(ie)%metdet, &
+               smf_grad0(:,:,:,k,ie))
        end do
     end do
   end subroutine smf_step_begin
@@ -424,6 +462,10 @@ contains
     do ie = nets, nete
        smf_flux(:,:,:,:,ie) = smf_flux(:,:,:,:,ie)*(dt*qsplit)
        smf_mom(:,:,:,:,ie) = smf_mom(:,:,:,:,ie)*(dt*qsplit)
+       do k = 1, nlev
+          call smf_gradient(elem(ie)%state%dp3d(:,:,k,nt), elem(ie)%metdet, &
+               smf_grad1(:,:,:,k,ie))
+       end do
     end do
     if (pmc_flux_check <= 0) return
 
