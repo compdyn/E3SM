@@ -24,6 +24,7 @@ use bndry_mod, only : bndry_exchangev
 use control_mod, only : hypervis_scaling, nu, nu_div, theta_hydrostatic_mode,&
      hv_theta_correction, hv_theta_thresh
 use perf_mod, only: t_startf, t_stopf
+use subcell_mass_flux_mod, only: smf_add_laplace
 
 implicit none
 private
@@ -36,7 +37,7 @@ public :: biharmonic_wk_theta
 contains
 
 
-subroutine biharmonic_wk_theta(elem,stens,vtens,deriv,edgebuf,hybrid,nt,nets,nete)
+subroutine biharmonic_wk_theta(elem,stens,vtens,deriv,edgebuf,hybrid,nt,nets,nete,smf_weight)
 
 !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
 ! compute weak biharmonic operator
@@ -51,6 +52,9 @@ real (kind=real_kind), dimension(np,np,2,nlev,nets:nete)  :: vtens
 real (kind=real_kind), dimension(np,np,nlev,4,nets:nete) :: stens  ! dp3d, theta, w,phi
 type (EdgeBuffer_t)  , intent(inout) :: edgebuf  ! initialized for 5 vars
 type (derivative_t)  , intent(in) :: deriv
+! if present: add smf_weight times the sub-element mass fluxes of the dp3d output (before
+! the DSS that the caller applies) to subcell_mass_flux_mod
+real (kind=real_kind), intent(in), optional :: smf_weight
 
 ! local
 integer :: i,j,k,kptr,ie,nlyr_tot,ssize
@@ -144,6 +148,8 @@ endif
       ! apply inverse mass matrix, then apply laplace again
       do k=1,nlev
          tmp(:,:)=rspheremv(:,:)*stens(:,:,k,1,ie)
+         if (present(smf_weight)) &
+              call smf_add_laplace(ie,k,tmp,deriv,elem(ie),.true.,smf_weight)
          stens(:,:,k,1,ie)=laplace_sphere_wk(tmp,deriv,elem(ie),var_coef=.true.)
 
          tmp(:,:)=rspheremv(:,:)*stens(:,:,k,2,ie)

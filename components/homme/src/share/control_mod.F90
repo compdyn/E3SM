@@ -103,6 +103,22 @@ module control_mod
  integer, public :: hv_theta_correction=0   ! 1=use HV on p-surface approximation for theta
  real (kind=real_kind), public :: hv_theta_thresh=.025d0  ! d(theta)/dp max threshold for HV correction term
 
+ ! Lagrangian particle transport for the PartMC coupling (theta-l only)
+ ! pmc_nc:         cells per element side for the sub-element air-mass fluxes and the
+ !                 particles (0 = off, 2 = the pg2 physics cells)
+ ! pmc_flux_check: 1 = check and print the mass budget of the fluxes every dynamics step;
+ !                 2 = also compare the cell masses with the physics grid (needs a physics
+ !                 grid with pmc_nc cells per element side)
+ ! pmc_npart:      mean number of passive test particles per cell and layer (0 = none)
+ ! pmc_transport:  how the test particles move: 1 = with the sub-element mass fluxes;
+ !                 2 = with winds interpolated to the particle (a control)
+ ! pmc_stat_freq:  print particle statistics every this many dynamics steps (0 = never)
+ integer, public :: pmc_nc = 0
+ integer, public :: pmc_flux_check = 0
+ real (kind=real_kind), public :: pmc_npart = 0
+ integer, public :: pmc_stat_freq = 0
+ integer, public :: pmc_transport = 1
+
  integer, public :: cubed_sphere_map = -1  ! -1 = chosen at run time
                                            !  0 = equi-angle Gnomonic (default)
                                            !  1 = equi-spaced Gnomonic (not yet coded)

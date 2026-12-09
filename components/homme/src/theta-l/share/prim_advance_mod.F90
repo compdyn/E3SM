@@ -18,7 +18,7 @@ module prim_advance_mod
   use control_mod,        only: dcmip16_mu, dcmip16_mu_s, hypervis_order, hypervis_subcycle,&
     integration, nu, nu_div, nu_p, nu_s, nu_top, prescribed_wind, qsplit, rsplit, test_case,&
     theta_hydrostatic_mode, tstep_type, theta_advect_form, hypervis_subcycle_tom, pgrad_correction,&
-    vtheta_thresh, dp3d_thresh
+    vtheta_thresh, dp3d_thresh, pmc_nc
   use derivative_mod,     only: derivative_t, divergence_sphere, gradient_sphere, laplace_sphere_wk,&
     laplace_z, vorticity_sphere, vlaplace_sphere_wk 
   use derivative_mod,     only: subcell_div_fluxes, subcell_dss_fluxes
@@ -44,6 +44,9 @@ module prim_advance_mod
   use test_mod,           only: set_prescribed_wind
 #endif
   use viscosity_theta,    only: biharmonic_wk_theta
+  use subcell_mass_flux_mod, only: smf_init1, smf_step_begin, smf_step_end, smf_add_div, &
+    smf_add_laplace, smf_save_local, smf_add_dss
+  use pmc_particle_mod,   only: pmc_step
 
 #ifdef TRILINOS
     use prim_derived_type_mod ,only : derived_type, initialize
@@ -72,6 +75,8 @@ contains
     type (element_t), intent(inout), target   :: elem(:)
     character(len=*)    , intent(in) :: integration
 
+    ! sub-element mass fluxes for particle transport (no-op unless pmc_nc > 0)
+    call smf_init1()
 
   end subroutine prim_advance_init1
 
@@ -135,6 +140,9 @@ contains
 
 ! default weights for computing mean dynamics fluxes
     eta_ave_w = 1d0/qsplit
+
+    ! sub-element mass fluxes: record the cell masses, zero the fluxes of this step
+    if (pmc_nc > 0) call smf_step_begin(elem,n0,nets,nete)
 
 !   this should not be needed, but in case physics update u without updating w b.c.:
     do ie=nets,nete
@@ -499,6 +507,13 @@ contains
     if (hypervis_order == 2 .and. nu>0) &
          call advance_hypervis(elem,hvcoord,hybrid,deriv,np1,nets,nete,dt_vis,eta_ave_w)
 
+    ! sub-element mass fluxes: everything that changes dp3d in this step is above
+    if (pmc_nc > 0) then
+       call smf_step_end(elem,hybrid,np1,dt,nets,nete)
+       ! and move the test particles with them (no-op unless pmc_npart > 0)
+       call pmc_step(elem,hybrid,n0,np1,dt,nets,nete)
+    endif
+
 
     ! warning: advance_physical_vis currently requires levels that are equally spaced in z
     if (dcmip16_mu>0) call advance_physical_vis(elem,hvcoord,hybrid,deriv,np1,nets,nete,dt,dcmip16_mu_s,dcmip16_mu)
@@ -635,7 +650,13 @@ contains
              elem(ie)%derived%dp_ref(:,:,:)
      enddo
      
-     call biharmonic_wk_theta(elem,stens,vtens,deriv,edge_g,hybrid,nt,nets,nete)
+     if (pmc_nc > 0) then
+        ! also the sub-element mass fluxes of the dp3d tendency -nu_p*stens(:,:,:,1,:)
+        call biharmonic_wk_theta(elem,stens,vtens,deriv,edge_g,hybrid,nt,nets,nete,&
+             smf_weight=-nu_p*eta_ave_w/hypervis_subcycle)
+     else
+        call biharmonic_wk_theta(elem,stens,vtens,deriv,edge_g,hybrid,nt,nets,nete)
+     endif
      
      do ie=nets,nete
         !add ref state back
@@ -662,6 +683,7 @@ contains
            stens(:,:,k,4,ie)=-nu_s*stens(:,:,k,4,ie) ! phi
         enddo
         
+        if (pmc_nc > 0) call smf_save_local(ie,nlev,stens(:,:,:,1,ie))
         kptr=0;      call edgeVpack_nlyr(edge_g,elem(ie)%desc,vtens(:,:,:,:,ie),2*nlev,kptr,nlyr_tot)
         kptr=2*nlev; call edgeVpack_nlyr(edge_g,elem(ie)%desc,stens(:,:,:,:,ie),ssize,kptr,nlyr_tot)
         
@@ -677,6 +699,8 @@ contains
         call edgeVunpack_nlyr(edge_g,elem(ie)%desc,vtens(:,:,:,:,ie),2*nlev,kptr,nlyr_tot)
         kptr=2*nlev
         call edgeVunpack_nlyr(edge_g,elem(ie)%desc,stens(:,:,:,:,ie),ssize,kptr,nlyr_tot)
+        if (pmc_nc > 0) call smf_add_dss(ie,elem(ie),edge_g,kptr,nlyr_tot,nlev,&
+             stens(:,:,:,1,ie),eta_ave_w/hypervis_subcycle)
         
         
         ! apply inverse mass matrix, accumulate tendencies
@@ -797,8 +821,13 @@ contains
            stens(:,:,k,2,ie)=xfac*lap_s(:,:,2)  ! vtheta_dp
            stens(:,:,k,3,ie)=xfac*lap_s(:,:,3)  ! w_i
            stens(:,:,k,4,ie)=xfac*lap_s(:,:,4)  ! phi_i
+
+           if (pmc_nc > 0) call smf_add_laplace(ie,k,elem(ie)%state%dp3d(:,:,k,nt),deriv,&
+                elem(ie),.false.,nu_scale_top(k)*nu_top*eta_ave_w/hypervis_subcycle_tom)
         enddo
         
+        ! stens holds the change over this subcycle, not a rate: hence eta_ave_w/dt2 below
+        if (pmc_nc > 0) call smf_save_local(ie,nlev_tom,stens(:,:,1:nlev_tom,1,ie))
         kptr=0;      
         call edgeVpack_nlyr(edge_g,elem(ie)%desc,vtens(:,:,:,:,ie),2*nlev_tom,kptr,nlyr_tom)
         kptr=2*nlev_tom; 
@@ -823,6 +852,8 @@ contains
         call edgeVunpack_nlyr(edge_g,elem(ie)%desc,vtens(:,:,:,:,ie),2*nlev_tom,kptr,nlyr_tom)
         kptr=2*nlev_tom
         call edgeVunpack_nlyr(edge_g,elem(ie)%desc,stens(:,:,:,1,ie),nlev_tom,kptr,nlyr_tom)
+        if (pmc_nc > 0) call smf_add_dss(ie,elem(ie),edge_g,kptr,nlyr_tom,nlev_tom,&
+             stens(:,:,1:nlev_tom,1,ie),eta_ave_w/dt2)
         kptr=kptr+nlev_tom
         call edgeVunpack_nlyr(edge_g,elem(ie)%desc,stens(:,:,:,2,ie),nlev_tom,kptr,nlyr_tom)
         if (.not.theta_hydrostatic_mode) then
@@ -1187,6 +1218,9 @@ contains
         vtemp(:,:,1,k) = elem(ie)%state%v(:,:,1,k,n0)*dp3d(:,:,k)
         vtemp(:,:,2,k) = elem(ie)%state%v(:,:,2,k,n0)*dp3d(:,:,k)
         elem(ie)%derived%vn0(:,:,:,k)=elem(ie)%derived%vn0(:,:,:,k)+eta_ave_w*vtemp(:,:,:,k)
+        ! and the same mean mass flux through the faces of the sub-element cells
+        if (pmc_nc > 0 .and. eta_ave_w /= 0) &
+             call smf_add_div(ie,k,vtemp(:,:,:,k),elem(ie),eta_ave_w)
 
         divdp(:,:,k)=divergence_sphere(vtemp(:,:,:,k),deriv,elem(ie))
         vort(:,:,k)=vorticity_sphere(elem(ie)%state%v(:,:,:,k,n0),deriv,elem(ie))
@@ -1677,6 +1711,8 @@ contains
      endif
 
 
+     if (pmc_nc > 0 .and. eta_ave_w /= 0) &
+          call smf_save_local(ie,nlev,elem(ie)%state%dp3d(:,:,:,np1))
      kptr=0
      call edgeVpack_nlyr(edge_g,elem(ie)%desc,elem(ie)%state%v(:,:,:,:,np1),2*nlev,kptr,nlyr_tot)
      kptr=kptr+2*nlev
@@ -1701,6 +1737,9 @@ contains
      call edgeVunpack_nlyr(edge_g,elem(ie)%desc,elem(ie)%state%v(:,:,:,:,np1),2*nlev,kptr,nlyr_tot)
      kptr=kptr+2*nlev
      call edgeVunpack_nlyr(edge_g,elem(ie)%desc,elem(ie)%state%dp3d(:,:,:,np1),nlev,kptr,nlyr_tot)
+     ! dp3d(np1) holds the change of state over dt2, not a rate: hence eta_ave_w/dt2
+     if (pmc_nc > 0 .and. eta_ave_w /= 0) call smf_add_dss(ie,elem(ie),edge_g,kptr,nlyr_tot,&
+          nlev,elem(ie)%state%dp3d(:,:,:,np1),eta_ave_w/dt2)
      kptr=kptr+nlev
      call edgeVunpack_nlyr(edge_g,elem(ie)%desc,elem(ie)%state%vtheta_dp(:,:,:,np1),nlev,kptr,nlyr_tot)
      if (.not. theta_hydrostatic_mode) then

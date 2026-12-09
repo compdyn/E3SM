@@ -28,6 +28,7 @@ module model_init_mod
   use physical_constants, only: g, TREF, Rgas, kappa
   use imex_mod,           only: test_imex_jacobian
   use eos,                only: phi_from_eos
+  use subcell_mass_flux_mod, only: smf_init2
 
   implicit none
 
@@ -91,6 +92,9 @@ contains
 
     enddo
 
+
+    ! sub-element mass fluxes for particle transport (no-op unless pmc_nc > 0)
+    call smf_init2(elem,hybrid,nets,nete)
 
     ! unit test for analytic jacobian and tri-diag solve used by IMEX methods
     if (.not. theta_hydrostatic_mode) &

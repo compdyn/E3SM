@@ -103,6 +103,11 @@ use physical_constants, only : Sx, Sy, Lx, Ly, dx, dy, dx_ref, dy_ref
     hv_ref_profiles,     &
     hv_theta_correction, &
     hv_theta_thresh, &
+    pmc_nc, &
+    pmc_flux_check, &
+    pmc_npart, &
+    pmc_stat_freq, &
+    pmc_transport, &
     vert_remap_q_alg, &
     vert_remap_u_alg, &
     se_fv_phys_remap_alg, &
@@ -328,6 +333,11 @@ use physical_constants, only : Sx, Sy, Lx, Ly, dx, dy, dx_ref, dy_ref
       hv_ref_profiles,       &
       hv_theta_correction,   &
       hv_theta_thresh,   &
+      pmc_nc, &
+      pmc_flux_check, &
+      pmc_npart, &
+      pmc_stat_freq, &
+      pmc_transport, &
       vert_remap_q_alg, &
       vert_remap_u_alg, &
       se_fv_phys_remap_alg, &
@@ -792,6 +802,11 @@ use physical_constants, only : Sx, Sy, Lx, Ly, dx, dy, dx_ref, dy_ref
     call MPI_bcast(hv_ref_profiles,    1, MPIinteger_t, par%root,par%comm,ierr)
     call MPI_bcast(hv_theta_correction,1, MPIinteger_t, par%root,par%comm,ierr)
     call MPI_bcast(hv_theta_thresh,1, MPIreal_t, par%root,par%comm,ierr)
+    call MPI_bcast(pmc_nc,1, MPIinteger_t, par%root,par%comm,ierr)
+    call MPI_bcast(pmc_flux_check,1, MPIinteger_t, par%root,par%comm,ierr)
+    call MPI_bcast(pmc_npart,1, MPIreal_t, par%root,par%comm,ierr)
+    call MPI_bcast(pmc_stat_freq,1, MPIinteger_t, par%root,par%comm,ierr)
+    call MPI_bcast(pmc_transport,1, MPIinteger_t, par%root,par%comm,ierr)
     call MPI_bcast(vert_remap_q_alg,1, MPIinteger_t, par%root,par%comm,ierr)
     call MPI_bcast(vert_remap_u_alg,1, MPIinteger_t, par%root,par%comm,ierr)
 
@@ -1192,6 +1207,11 @@ end if
        write(iulog,*)"readnl: hv_ref_profiles   = ",hv_ref_profiles
        write(iulog,*)"readnl: hv_theta_correction= ",hv_theta_correction
        write(iulog,*)"readnl: hv_theta_thresh   = ",hv_theta_thresh
+       write(iulog,*)"readnl: pmc_nc            = ",pmc_nc
+       write(iulog,*)"readnl: pmc_flux_check    = ",pmc_flux_check
+       write(iulog,*)"readnl: pmc_npart         = ",pmc_npart
+       write(iulog,*)"readnl: pmc_stat_freq     = ",pmc_stat_freq
+       write(iulog,*)"readnl: pmc_transport     = ",pmc_transport
        if (hv_ref_profiles==0 .and. hv_theta_correction==1) then
           call abortmp("hv_theta_correction=1 requires hv_ref_profiles=1 or 2")
        endif
