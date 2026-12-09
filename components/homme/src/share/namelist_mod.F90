@@ -112,6 +112,7 @@ use physical_constants, only : Sx, Sy, Lx, Ly, dx, dy, dx_ref, dy_ref
     pmc_out_freq, &
     pmc_ret_cmax, &
     pmc_order, &
+    pmc_dp_adjust, &
     vert_remap_q_alg, &
     vert_remap_u_alg, &
     se_fv_phys_remap_alg, &
@@ -346,6 +347,7 @@ use physical_constants, only : Sx, Sy, Lx, Ly, dx, dy, dx_ref, dy_ref
       pmc_out_freq, &
       pmc_ret_cmax, &
       pmc_order, &
+      pmc_dp_adjust, &
       vert_remap_q_alg, &
       vert_remap_u_alg, &
       se_fv_phys_remap_alg, &
@@ -819,6 +821,7 @@ use physical_constants, only : Sx, Sy, Lx, Ly, dx, dy, dx_ref, dy_ref
     call MPI_bcast(pmc_out_freq,1, MPIinteger_t, par%root,par%comm,ierr)
     call MPI_bcast(pmc_ret_cmax,1, MPIreal_t, par%root,par%comm,ierr)
     call MPI_bcast(pmc_order,   1, MPIinteger_t, par%root,par%comm,ierr)
+    call MPI_bcast(pmc_dp_adjust,1, MPIinteger_t, par%root,par%comm,ierr)
     call MPI_bcast(vert_remap_q_alg,1, MPIinteger_t, par%root,par%comm,ierr)
     call MPI_bcast(vert_remap_u_alg,1, MPIinteger_t, par%root,par%comm,ierr)
 
@@ -1228,6 +1231,7 @@ end if
        write(iulog,*)"readnl: pmc_out_freq      = ",pmc_out_freq
        write(iulog,*)"readnl: pmc_ret_cmax      = ",pmc_ret_cmax
        write(iulog,*)"readnl: pmc_order         = ",pmc_order
+       write(iulog,*)"readnl: pmc_dp_adjust     = ",pmc_dp_adjust
        if (hv_ref_profiles==0 .and. hv_theta_correction==1) then
           call abortmp("hv_theta_correction=1 requires hv_ref_profiles=1 or 2")
        endif

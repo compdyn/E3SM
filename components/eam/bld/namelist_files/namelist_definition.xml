@@ -6768,6 +6768,16 @@ that varies linearly over each cell.
 Default: 1
 </entry>
 
+<entry id="pmc_dp_adjust" type="integer" category="se"
+       group="ctl_nl" valid_values="0,1,2,3" >
+Water vapor change of the physics and the test particles of the PartMC coupling. 0: the
+surface pressure takes the change of the column, the layers stay on their reference levels
+and the particles keep their layers (the model's own way). 1: each layer takes its own
+change; this changes the model results. 2: as 0, and the particles are remapped from the
+layers with their own changes to the reference levels. 3: same as 0 in EAM.
+Default: 0
+</entry>
+
 <entry id="vtheta_thresh" type="real" category="se"
        group="ctl_nl" valid_values="" >
 Minimum threshold for virtual potential temperature in the theta dycore.

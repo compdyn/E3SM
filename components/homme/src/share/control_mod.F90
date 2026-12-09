@@ -136,6 +136,17 @@ module control_mod
  !                 dynamical core's own flux profile. 3: as 2, and the air mass is not
  !                 uniform over the cell but linear, with the first moments of dp3d.
  integer, public :: pmc_order = 1
+ ! pmc_dp_adjust:  how the water vapour change of the physics changes the air mass, and
+ !                 what the test particles do then. 0: the model's own way. In EAM the
+ !                 surface pressure takes the change of the column, the layers stay on
+ !                 their reference levels, and the particles keep their layers; outside
+ !                 EAM each layer takes its own change. 1: each layer takes its own change
+ !                 in EAM too. This changes the model results; it is for diagnosing the
+ !                 particle number per unit mass of dry air. 2: the surface pressure takes
+ !                 the change (the EAM way, also outside EAM), and the particles are
+ !                 remapped from the layers with their own changes to the reference
+ !                 levels. 3: the EAM way without the remap of the particles, outside EAM.
+ integer, public :: pmc_dp_adjust = 0
 
  integer, public :: cubed_sphere_map = -1  ! -1 = chosen at run time
                                            !  0 = equi-angle Gnomonic (default)

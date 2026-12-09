@@ -67,7 +67,7 @@ module pmc_particle_mod
   private
   save
 
-  public :: pmc_step, pmc_remap
+  public :: pmc_step, pmc_remap, pmc_vapor_layers
 
   ! particles of this task
   integer :: npart = 0
@@ -107,6 +107,10 @@ module pmc_particle_mod
   real (kind=real_kind), allocatable :: disp(:,:,:,:,:)
   real (kind=real_kind) :: cnum = 0     ! particles per unit air mass
   logical :: started = .false.
+  ! pmc_dp_adjust = 2: the layers of an element after the physics has changed the water
+  ! vapour of each layer, before the model puts them back on the reference levels
+  real (kind=real_kind), allocatable :: dp_vapor(:,:,:,:)
+  logical, allocatable :: has_vapor(:)
   integer :: nstep = 0
   ! counters of the current step (this task)
   integer :: ncross_max = 0, nmigrated = 0, nstuck = 0
@@ -144,6 +148,7 @@ contains
     if (nets /= 1 .or. nete /= nelemd) &
          call abortmp('pmc particles: horizontal threading is not supported')
 
+    if (started) call vapor_rebin(elem, n0)
     due = .false.
     if (pmc_stat_freq > 0) due = (mod(nstep, pmc_stat_freq) == 0)
     if (.not. started) then
@@ -245,6 +250,63 @@ contains
     grad_end = gnew
     deallocate(mnew, gnew)
   end subroutine pmc_remap
+
+
+  subroutine pmc_vapor_layers(elem, dp)
+    ! pmc_dp_adjust = 2. Call when the physics has changed the water vapour and the model
+    ! is about to change the surface pressure by the change of the column and to put the
+    ! layers on the reference levels for it. dp are the layers of this element with each
+    ! one's own change, which is where the air and the particles of each layer are.
+
+    type (element_t),      intent(in) :: elem
+    real (kind=real_kind), intent(in) :: dp(np,np,nlev)
+
+    if (.not. started) return
+    if (.not. allocated(dp_vapor)) then
+       allocate(dp_vapor(np,np,nlev,nelemd), has_vapor(nelemd))
+       has_vapor = .false.
+    end if
+    dp_vapor(:,:,:,elem%LocalId) = dp
+    has_vapor(elem%LocalId) = .true.
+  end subroutine pmc_vapor_layers
+
+
+  subroutine vapor_rebin(elem, n0)
+    ! pmc_dp_adjust = 2, at the start of the step after pmc_vapor_layers: the model has
+    ! put the layers on the reference levels without moving the air. For the particles
+    ! this is a remap, from the layers dp_vapor to the layers of time level n0.
+
+    type (element_t), intent(in) :: elem(:)
+    integer,          intent(in) :: n0
+
+    real (kind=real_kind), allocatable :: mnew(:,:,:,:), gnew(:,:,:,:,:)
+    integer :: ie, k
+
+    if (.not. allocated(has_vapor)) return
+    if (.not. any(has_vapor)) return
+    allocate(mnew(pmc_nc,pmc_nc,nlev,nelemd), gnew(pmc_nc,pmc_nc,2,nlev,nelemd))
+    mnew = mass_end
+    gnew = grad_end
+    do ie = 1, nelemd
+       if (.not. has_vapor(ie)) cycle
+       do k = 1, nlev
+          mass_end(:,:,k,ie) = subcell_integration(dp_vapor(:,:,k,ie), np, pmc_nc, &
+               elem(ie)%metdet)
+          mnew(:,:,k,ie) = subcell_integration(elem(ie)%state%dp3d(:,:,k,n0), np, &
+               pmc_nc, elem(ie)%metdet)
+          if (pmc_order == 3) then
+             call smf_gradient(dp_vapor(:,:,k,ie), elem(ie)%metdet, grad_end(:,:,:,k,ie))
+             call smf_gradient(elem(ie)%state%dp3d(:,:,k,n0), elem(ie)%metdet, &
+                  gnew(:,:,:,k,ie))
+          end if
+       end do
+    end do
+    call rebin(mnew, gnew)
+    mass_end = mnew
+    grad_end = gnew
+    has_vapor = .false.
+    deallocate(mnew, gnew)
+  end subroutine vapor_rebin
 
 
   subroutine reference_mass(elem, nt)

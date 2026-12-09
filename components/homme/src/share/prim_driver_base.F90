@@ -27,7 +27,7 @@ module prim_driver_base
                               red_sum, red_sum_int, red_flops, initreductionbuffer, &
                               red_max_index, red_min_index
 #ifdef MODEL_THETA_L
-  use pmc_particle_mod, only : pmc_remap
+  use pmc_particle_mod, only : pmc_remap, pmc_vapor_layers
 #endif
 #if !defined(CAM) && !defined(SCREAM)
   use prim_restart_mod, only : initrestartfile
@@ -1559,7 +1559,7 @@ contains
   !    remap                    remap back to ref levels.  ps_v now valid
   !    write restart files      ps_v ok for restart
   !
-  use control_mod,        only : use_moisture, dt_remap_factor
+  use control_mod,        only : use_moisture, dt_remap_factor, pmc_dp_adjust
   use hybvcoord_mod,      only : hvcoord_t
 #ifdef MODEL_THETA_L
   use physical_constants, only : cp, g, kappa, Rgas, p0
@@ -1608,6 +1608,8 @@ contains
   else
     adjust_ps=.false.  ! Lagrangian case can support adjusting dp3d or ps
   endif
+  ! experiments for the test particles: the way of EAM, see below
+  if (pmc_dp_adjust >= 2) adjust_ps=.true.
 #else
   adjust_ps=.true.     ! preqx requires forcing to stay on reference levels
 #endif
@@ -1615,6 +1617,10 @@ contains
 #if defined(CAM) && !defined(SCREAM) 
   adjust_ps=.true.     ! Special case when CAM is defined, and SCREAM is not defined, 
                        ! require forcing to stay on reference levels no matter dt_remap_factor
+#ifdef MODEL_THETA_L
+  ! experiment for the test particles: let each layer take its own water vapour change
+  if (pmc_dp_adjust == 1 .and. dt_remap_factor /= 0) adjust_ps=.false.
+#endif
 #endif
 
   dp=elem%state%dp3d(:,:,:,np1)
@@ -1710,6 +1716,10 @@ contains
    if (use_moisture) then
       ! compute water vapor adjusted dp3d:
       if (adjust_ps) then
+#ifdef MODEL_THETA_L
+         ! test particles: the layers as they are with each one's own vapour change
+         if (pmc_dp_adjust == 2) call pmc_vapor_layers(elem, dp_adj)
+#endif
          ! compute new dp3d from adjusted ps()
          do k=1,nlev
             dp_adj(:,:,k) = ( hvcoord%hyai(k+1) - hvcoord%hyai(k) )*hvcoord%ps0 + &
