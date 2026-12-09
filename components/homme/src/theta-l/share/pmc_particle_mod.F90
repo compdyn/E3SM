@@ -107,6 +107,9 @@ module pmc_particle_mod
   integer :: nstep = 0
   ! counters of the current step (this task)
   integer :: ncross_max = 0, nmigrated = 0, nstuck = 0
+  ! set when the exchange of particles between tasks has gone on for too many rounds:
+  ! every particle that is still under way then ends its step where it is
+  logical :: force_stop = .false.
 
   integer, parameter :: max_cross = 10000   ! cell crossings of one particle in one step
   ! pmc_transport = 3: starting points of the pairs in the reference element; the label
@@ -595,6 +598,7 @@ contains
     round = 0
     do
        round = round + 1
+       force_stop = round > 200
        p = first
        do while (p <= npart)
           if (pmc_transport == 2 .or. (pmc_transport == 3 .and. p_id(p) < 0)) then
@@ -639,6 +643,11 @@ contains
     integer :: ie, i, j, k, it, e, idx, tx, ty
 
     dest = -1
+    if (force_stop) then
+       p_tau(p) = 1
+       nstuck = nstuck + 1
+       return
+    end if
     ie = p_ie(p)
     i = p_i(p)
     j = p_j(p)
@@ -766,19 +775,32 @@ contains
   subroutine move_one_interp(p, dest)
     ! As move_one, for pmc_transport = 2: midpoint steps in the reference coordinates
     ! (xi, eta) of the element with the displacement field disp, cut at the element edge.
+    !
+    ! The interpolated winds of two elements can both point to their common edge. A
+    ! particle that has crossed an edge in this step and would leave its new element at
+    ! once stays on the edge and moves along it for the rest of the step (counted with the
+    ! stuck particles).
 
     integer, intent(in)  :: p
     integer, intent(out) :: dest
 
     real (kind=real_kind) :: xi, eta, rem, u(2), x1, y1, th, a
+    real (kind=real_kind), parameter :: th_min = 1e-12_real_kind
     integer :: ie, k, it, e
+    logical :: crossed
 
     dest = -1
+    if (force_stop) then
+       p_tau(p) = 1
+       nstuck = nstuck + 1
+       return
+    end if
     ie = p_ie(p)
     k = p_k(p)
     xi = -1 + 2*((p_i(p) - 1) + p_x(p))/pmc_nc
     eta = -1 + 2*((p_j(p) - 1) + p_y(p))/pmc_nc
     rem = 1 - p_tau(p)     ! fraction of the step still to do
+    crossed = p_tau(p) > 0 ! under way: it has come here across an edge in this step
 
     do it = 1, max_cross
        u = interp_disp(xi, eta, k, ie)
@@ -813,9 +835,23 @@ contains
           end if
        end if
        th = min(1.0_real_kind, max(0.0_real_kind, th))
+       if (th <= th_min .and. crossed) then
+          ! pushed back to the edge it has just crossed: move along the edge
+          if (e == 2 .or. e == 4) then
+             eta = min(1.0_real_kind, max(-1.0_real_kind, y1))
+          else
+             xi = min(1.0_real_kind, max(-1.0_real_kind, x1))
+          end if
+          rem = 0
+          nstuck = nstuck + 1
+          exit
+       end if
        xi = min(1.0_real_kind, max(-1.0_real_kind, xi + th*(x1 - xi)))
        eta = min(1.0_real_kind, max(-1.0_real_kind, eta + th*(y1 - eta)))
        rem = rem*(1 - th)
+       ! a particle that crosses at the very start of the step is marked as under way
+       if (th <= th_min) rem = rem*(1 - 1e-9_real_kind)
+       crossed = .true.
 
        ! into the neighbouring element: a is the position along the shared edge
        if (e == 1 .or. e == 3) then

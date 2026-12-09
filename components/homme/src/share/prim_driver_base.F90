@@ -26,11 +26,11 @@ module prim_driver_base
   use reduction_mod,    only: reductionbuffer_ordered_1d_t, red_min, red_max, red_max_int, &
                               red_sum, red_sum_int, red_flops, initreductionbuffer, &
                               red_max_index, red_min_index
-#if !defined(CAM) && !defined(SCREAM)
-  use prim_restart_mod, only : initrestartfile
 #ifdef MODEL_THETA_L
   use pmc_particle_mod, only : pmc_remap
 #endif
+#if !defined(CAM) && !defined(SCREAM)
+  use prim_restart_mod, only : initrestartfile
   use restart_io_mod ,  only : readrestart
   use test_mod,         only: set_test_initial_conditions, compute_test_forcing
 #endif
