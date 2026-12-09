@@ -22,13 +22,17 @@ module pmc_particle_mod
   ! Vertical motion: none between vertical remaps, because the layers are material
   ! surfaces. At a vertical remap (pmc_remap, called by the driver) the particle keeps its
   ! place in the cumulative air mass of its cell column and takes the layer that holds
-  ! that place. When the physics changes the layer masses (water vapour), the particle
-  ! keeps its layer and its place in it, as the tracer masses of the host model do.
+  ! that place. When the physics changes the water vapour and the model puts the layers
+  ! back on their reference levels, the particle is remapped in the same way, from the
+  ! layers with their own vapour changes to the layers of the model, so that it follows
+  ! the dry air (pmc_dp_adjust = 4, the default, or 2). With pmc_dp_adjust = 0 it keeps
+  ! its layer and its place in it, as the tracer masses of the host model do.
   !
   ! Particles are created on the first call: a Poisson number in each cell and layer with
   ! mean pmc_npart times the cell's reference air mass over its global mean (a uniform
-  ! mixing ratio). The reference air mass is the total mass of the dynamics (pmc_ref = 0)
-  ! or the dry air mass (pmc_ref = 1). Statistics of the counts against the reference
+  ! mixing ratio). The reference air mass is the dry air mass (pmc_ref = 1, the default;
+  ! all of the air where the model has no water vapour) or the total mass of the dynamics
+  ! (pmc_ref = 0). Statistics of the counts against the reference
   ! mass are printed every pmc_stat_freq steps, for the state at the start of a step. With
   ! pmc_ref = 1, pmc_stat_freq must be a multiple of dt_tracer_factor, so that the water
   ! vapour belongs to the same time as the layer masses.
@@ -107,7 +111,7 @@ module pmc_particle_mod
   real (kind=real_kind), allocatable :: disp(:,:,:,:,:)
   real (kind=real_kind) :: cnum = 0     ! particles per unit air mass
   logical :: started = .false.
-  ! pmc_dp_adjust = 2: the layers of an element after the physics has changed the water
+  ! pmc_dp_adjust = 2 or 4: the layers of an element after the physics has changed the water
   ! vapour of each layer, before the model puts them back on the reference levels
   real (kind=real_kind), allocatable :: dp_vapor(:,:,:,:)
   logical, allocatable :: has_vapor(:)
@@ -152,6 +156,11 @@ contains
     due = .false.
     if (pmc_stat_freq > 0) due = (mod(nstep, pmc_stat_freq) == 0)
     if (.not. started) then
+       ! the control with interpolated winds is defined with the uniform air mass of the
+       ! first-order velocity
+       if (pmc_transport == 2) pmc_order = 1
+       ! without water vapour all of the air is dry
+       if (.not. (use_moisture .and. qsize >= 1)) pmc_ref = 0
        allocate(mass_end(pmc_nc,pmc_nc,nlev,nelemd), refmass(pmc_nc,pmc_nc,nlev,nelemd), &
             area(pmc_nc,pmc_nc,nelemd), xyz(3,np,np,nelemd), &
             grad_end(pmc_nc,pmc_nc,2,nlev,nelemd))
@@ -253,7 +262,7 @@ contains
 
 
   subroutine pmc_vapor_layers(elem, dp)
-    ! pmc_dp_adjust = 2. Call when the physics has changed the water vapour and the model
+    ! pmc_dp_adjust = 2 or 4. Call when the physics has changed the water vapour and the model
     ! is about to change the surface pressure by the change of the column and to put the
     ! layers on the reference levels for it. dp are the layers of this element with each
     ! one's own change, which is where the air and the particles of each layer are.
@@ -272,7 +281,7 @@ contains
 
 
   subroutine vapor_rebin(elem, n0)
-    ! pmc_dp_adjust = 2, at the start of the step after pmc_vapor_layers: the model has
+    ! pmc_dp_adjust = 2 or 4, at the start of the step after pmc_vapor_layers: the model has
     ! put the layers on the reference levels without moving the air. For the particles
     ! this is a remap, from the layers dp_vapor to the layers of time level n0.
 
@@ -318,8 +327,6 @@ contains
 
     integer :: ie, k
 
-    if (pmc_ref == 1 .and. .not. (use_moisture .and. qsize >= 1)) &
-         call abortmp('pmc_ref = 1 needs water vapour as the first tracer')
     do ie = 1, nelemd
        do k = 1, nlev
           if (pmc_ref == 1) then

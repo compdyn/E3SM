@@ -124,7 +124,7 @@ module control_mod
  real (kind=real_kind), public :: pmc_npart = 0
  integer, public :: pmc_stat_freq = 0
  integer, public :: pmc_transport = 1
- integer, public :: pmc_ref = 0
+ integer, public :: pmc_ref = 1
  integer, public :: pmc_out_freq = 0
  ! pmc_ret_cmax:   the distances of the particles from their starting points are only
  !                 counted for particles that started with at most this much air above
@@ -135,18 +135,24 @@ module control_mod
  !                 mass flux varies linearly along each face, with the first moment of the
  !                 dynamical core's own flux profile. 3: as 2, and the air mass is not
  !                 uniform over the cell but linear, with the first moments of dp3d.
- integer, public :: pmc_order = 1
+ !                 The control with interpolated winds (pmc_transport = 2) always uses the
+ !                 uniform air mass of 1.
+ integer, public :: pmc_order = 3
  ! pmc_dp_adjust:  how the water vapour change of the physics changes the air mass, and
- !                 what the test particles do then. 0: the model's own way. In EAM the
- !                 surface pressure takes the change of the column, the layers stay on
- !                 their reference levels, and the particles keep their layers; outside
- !                 EAM each layer takes its own change. 1: each layer takes its own change
+ !                 what the test particles do then. 4: the model's own way, and the
+ !                 particles follow the dry air. Where the surface pressure takes the
+ !                 change of the column and the layers stay on their reference levels
+ !                 (EAM), the particles are remapped from the layers with their own
+ !                 changes to the reference levels. Where each layer takes its own change
+ !                 (outside EAM) they keep their layers. This never changes the model.
+ !                 0: the model's own way, and the particles keep their layers in EAM
+ !                 too, as the tracer masses of the model do. 1: each layer takes its own change
  !                 in EAM too. This changes the model results; it is for diagnosing the
  !                 particle number per unit mass of dry air. 2: the surface pressure takes
  !                 the change (the EAM way, also outside EAM), and the particles are
  !                 remapped from the layers with their own changes to the reference
  !                 levels. 3: the EAM way without the remap of the particles, outside EAM.
- integer, public :: pmc_dp_adjust = 0
+ integer, public :: pmc_dp_adjust = 4
 
  integer, public :: cubed_sphere_map = -1  ! -1 = chosen at run time
                                            !  0 = equi-angle Gnomonic (default)

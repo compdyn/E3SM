@@ -6742,8 +6742,8 @@ Default: 1
 <entry id="pmc_ref" type="integer" category="se"
        group="ctl_nl" valid_values="0,1" >
 Air mass that the test particles follow at the start and are compared
-with: 0 all of it, 1 the dry air.
-Default: 0
+with: 0 all of it, 1 the dry air. Without water vapor in the model 1 is the same as 0.
+Default: 1
 </entry>
 
 <entry id="pmc_out_freq" type="integer" category="se"
@@ -6764,18 +6764,21 @@ Default: 1e99
        group="ctl_nl" valid_values="1,2,3" >
 Flux-matched particle velocity of the PartMC coupling. 1: the normal mass flux is uniform
 along each cell face. 2: it varies linearly along each face. 3: as 2, with an air mass
-that varies linearly over each cell.
-Default: 1
+that varies linearly over each cell. The control with interpolated winds
+(pmc_transport = 2) always uses the uniform air mass of 1.
+Default: 3
 </entry>
 
 <entry id="pmc_dp_adjust" type="integer" category="se"
-       group="ctl_nl" valid_values="0,1,2,3" >
-Water vapor change of the physics and the test particles of the PartMC coupling. 0: the
-surface pressure takes the change of the column, the layers stay on their reference levels
-and the particles keep their layers (the model's own way). 1: each layer takes its own
-change; this changes the model results. 2: as 0, and the particles are remapped from the
-layers with their own changes to the reference levels. 3: same as 0 in EAM.
-Default: 0
+       group="ctl_nl" valid_values="0,1,2,3,4" >
+Water vapor change of the physics and the test particles of the PartMC coupling. 4: the
+surface pressure takes the change of the column and the layers stay on their reference
+levels (the model's own way), and the particles follow the dry air: they are remapped from
+the layers with their own changes to the reference levels. The model results are unchanged.
+0: the model's own way, and the particles keep their layers, as the tracer masses of the
+model do. 1: each layer takes its own change; this changes the model results. 2: same as 4
+in EAM. 3: same as 0 in EAM.
+Default: 4
 </entry>
 
 <entry id="vtheta_thresh" type="real" category="se"

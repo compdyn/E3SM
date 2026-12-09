@@ -1609,7 +1609,7 @@ contains
     adjust_ps=.false.  ! Lagrangian case can support adjusting dp3d or ps
   endif
   ! experiments for the test particles: the way of EAM, see below
-  if (pmc_dp_adjust >= 2) adjust_ps=.true.
+  if (pmc_dp_adjust == 2 .or. pmc_dp_adjust == 3) adjust_ps=.true.
 #else
   adjust_ps=.true.     ! preqx requires forcing to stay on reference levels
 #endif
@@ -1718,7 +1718,7 @@ contains
       if (adjust_ps) then
 #ifdef MODEL_THETA_L
          ! test particles: the layers as they are with each one's own vapour change
-         if (pmc_dp_adjust == 2) call pmc_vapor_layers(elem, dp_adj)
+         if (pmc_dp_adjust == 2 .or. pmc_dp_adjust == 4) call pmc_vapor_layers(elem, dp_adj)
 #endif
          ! compute new dp3d from adjusted ps()
          do k=1,nlev
