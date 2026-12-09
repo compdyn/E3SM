@@ -154,6 +154,13 @@ contains
     ! if "prescribed wind" set dynamics explicitly and skip time-integration
     if (prescribed_wind ==1 ) then
        call set_prescribed_wind(elem,deriv,hybrid,hvcoord,dt,tl,nets,nete,eta_ave_w)
+       if (pmc_nc > 0) then
+          ! kinematic test of the particle transport: the layer thickness follows the
+          ! discrete continuity equation with the prescribed wind
+          call pmc_kinematic_dp3d(elem,deriv,hybrid,dt,n0,nm1,np1,nets,nete,eta_ave_w)
+          call smf_step_end(elem,hybrid,np1,dt,nets,nete)
+          call pmc_step(elem,hybrid,n0,np1,dt,nets,nete)
+       endif
        call t_stopf('prim_advance_exp')
        return
     endif
@@ -526,6 +533,70 @@ contains
     endif
     call t_stopf('prim_advance_exp')
   end subroutine prim_advance_exp
+
+
+  subroutine pmc_kinematic_dp3d(elem,deriv,hybrid,dt,n0,nm1,np1,nets,nete,eta_ave_w)
+  ! Prescribed-wind tests with the sub-element mass fluxes on (pmc_nc > 0): advance dp3d
+  ! from time level n0 to np1 with the continuity equation of the dynamical core,
+  !    d(dp3d)/dt = -div(v dp3d),
+  ! using the five Runge-Kutta stages of tstep_type = 5 and the DSS after each, as
+  ! compute_andor_apply_rhs does, and accumulate the fluxes in the same way. The wind is
+  ! held at the mean of its prescribed values at the two ends of the step. This replaces
+  ! the dp3d(np1) that set_prescribed_wind derives from the prescribed vertical velocity,
+  ! so the layers float with the discrete horizontal divergence until the next remap.
+  ! There is no hyperviscosity. Time level nm1 of dp3d is used as work space.
+  type (element_t),      intent(inout), target :: elem(:)
+  type (derivative_t),   intent(in)            :: deriv
+  type (hybrid_t),       intent(in)            :: hybrid
+  real (kind=real_kind), intent(in)            :: dt, eta_ave_w
+  integer,               intent(in)            :: n0, nm1, np1, nets, nete
+
+  real (kind=real_kind) :: vdp(np,np,2), div(np,np), tmp(np,np,nlev), dt2, w
+  integer :: stage, ie, k, itgt, ibase, isrc
+
+  do stage = 1, 5
+     select case (stage)
+     case (1)                     ! u1 = u0 + dt/5 RHS(u0)
+        itgt = nm1;  ibase = n0;  isrc = n0;   dt2 = dt/5;    w = eta_ave_w/4
+     case (2)                     ! u2 = u0 + dt/5 RHS(u1)
+        itgt = np1;  ibase = n0;  isrc = nm1;  dt2 = dt/5;    w = 0
+     case (3)                     ! u3 = u0 + dt/3 RHS(u2)
+        itgt = np1;  ibase = n0;  isrc = np1;  dt2 = dt/3;    w = 0
+     case (4)                     ! u4 = u0 + 2dt/3 RHS(u3)
+        itgt = np1;  ibase = n0;  isrc = np1;  dt2 = 2*dt/3;  w = 0
+     case (5)                     ! u5 = (5 u1 - u0)/4 + 3dt/4 RHS(u4)
+        itgt = np1;  ibase = nm1; isrc = np1;  dt2 = 3*dt/4;  w = 3*eta_ave_w/4
+        do ie = nets, nete
+           elem(ie)%state%dp3d(:,:,:,nm1) = (5*elem(ie)%state%dp3d(:,:,:,nm1) &
+                - elem(ie)%state%dp3d(:,:,:,n0))/4
+        end do
+     end select
+     do ie = nets, nete
+        do k = 1, nlev
+           vdp(:,:,1) = (elem(ie)%state%v(:,:,1,k,n0) + elem(ie)%state%v(:,:,1,k,np1))/2 &
+                *elem(ie)%state%dp3d(:,:,k,isrc)
+           vdp(:,:,2) = (elem(ie)%state%v(:,:,2,k,n0) + elem(ie)%state%v(:,:,2,k,np1))/2 &
+                *elem(ie)%state%dp3d(:,:,k,isrc)
+           if (w /= 0) call smf_add_div(ie,k,vdp,elem(ie),w)
+           div = divergence_sphere(vdp,deriv,elem(ie))
+           tmp(:,:,k) = elem(ie)%spheremp(:,:)*(elem(ie)%state%dp3d(:,:,k,ibase) - dt2*div)
+        end do
+        elem(ie)%state%dp3d(:,:,:,itgt) = tmp
+        if (w /= 0) call smf_save_local(ie,nlev,elem(ie)%state%dp3d(:,:,:,itgt))
+        call edgeVpack_nlyr(edge_g,elem(ie)%desc,elem(ie)%state%dp3d(:,:,:,itgt),nlev,0,nlev)
+     end do
+     call bndry_exchangeV(hybrid,edge_g)
+     do ie = nets, nete
+        call edgeVunpack_nlyr(edge_g,elem(ie)%desc,elem(ie)%state%dp3d(:,:,:,itgt),nlev,0,nlev)
+        ! dp3d(itgt) holds the change of state over dt2, not a rate: hence w/dt2
+        if (w /= 0) call smf_add_dss(ie,elem(ie),edge_g,0,nlev,nlev, &
+             elem(ie)%state%dp3d(:,:,:,itgt),w/dt2)
+        do k = 1, nlev
+           elem(ie)%state%dp3d(:,:,k,itgt) = elem(ie)%rspheremp(:,:)*elem(ie)%state%dp3d(:,:,k,itgt)
+        end do
+     end do
+  end do
+  end subroutine pmc_kinematic_dp3d
 
 !----------------------------- APPLYCAMFORCING-DYNAMICS ----------------------------
 

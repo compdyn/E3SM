@@ -115,11 +115,21 @@ module control_mod
  !                 3 = pairs of particles from the same points, one moved each way, to
  !                 compare the paths (no pmc_npart random particles then)
  ! pmc_stat_freq:  print particle statistics every this many dynamics steps (0 = never)
+ ! pmc_ref:        air mass that the particle number follows at the start and is compared
+ !                 with: 0 = all of it, 1 = the dry air
+ ! pmc_out_freq:   write the particle counts of all cells and layers to files every this
+ !                 many dynamics steps (0 = never)
  integer, public :: pmc_nc = 0
  integer, public :: pmc_flux_check = 0
  real (kind=real_kind), public :: pmc_npart = 0
  integer, public :: pmc_stat_freq = 0
  integer, public :: pmc_transport = 1
+ integer, public :: pmc_ref = 0
+ integer, public :: pmc_out_freq = 0
+ ! pmc_ret_cmax:   the distances of the particles from their starting points are only
+ !                 counted for particles that started with at most this much air above
+ !                 them (Pa); for prescribed flows that return only part of the air
+ real (kind=real_kind), public :: pmc_ret_cmax = 1.0d99
 
  integer, public :: cubed_sphere_map = -1  ! -1 = chosen at run time
                                            !  0 = equi-angle Gnomonic (default)

@@ -6705,6 +6705,54 @@ Max threshold for Laplacian on pressure surface d(theta)/dp correction term.
 Default (set by dycore)
 </entry>
 
+<entry id="pmc_nc" type="integer" category="se"
+       group="ctl_nl" valid_values="" >
+Number of cells per element side for the sub-element air-mass fluxes
+that move the PartMC particles (2 is the pg2 physics grid). 0 turns the
+flux capture off.
+Default: 0
+</entry>
+
+<entry id="pmc_flux_check" type="integer" category="se"
+       group="ctl_nl" valid_values="0,1,2" >
+Checks of the sub-element air-mass fluxes: 0 none, 1 once per day,
+2 every dynamics step.
+Default: 0
+</entry>
+
+<entry id="pmc_npart" type="real" category="se"
+       group="ctl_nl" valid_values="" >
+Mean number of passive test particles per cell and layer.
+Default: 0
+</entry>
+
+<entry id="pmc_stat_freq" type="integer" category="se"
+       group="ctl_nl" valid_values="" >
+Number of dynamics steps between particle statistics.
+Default: 0
+</entry>
+
+<entry id="pmc_transport" type="integer" category="se"
+       group="ctl_nl" valid_values="1,2,3" >
+Particle transport: 1 flux-matched velocity, 2 interpolated winds,
+3 pairs of particles that compare the two.
+Default: 1
+</entry>
+
+<entry id="pmc_ref" type="integer" category="se"
+       group="ctl_nl" valid_values="0,1" >
+Air mass that the test particles follow at the start and are compared
+with: 0 all of it, 1 the dry air.
+Default: 0
+</entry>
+
+<entry id="pmc_out_freq" type="integer" category="se"
+       group="ctl_nl" valid_values="" >
+Number of dynamics steps between files of the particle counts of all
+cells and layers. 0 writes none.
+Default: 0
+</entry>
+
 <entry id="vtheta_thresh" type="real" category="se"
        group="ctl_nl" valid_values="" >
 Minimum threshold for virtual potential temperature in the theta dycore.

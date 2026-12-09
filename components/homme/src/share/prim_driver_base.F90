@@ -28,6 +28,9 @@ module prim_driver_base
                               red_max_index, red_min_index
 #if !defined(CAM) && !defined(SCREAM)
   use prim_restart_mod, only : initrestartfile
+#ifdef MODEL_THETA_L
+  use pmc_particle_mod, only : pmc_remap
+#endif
   use restart_io_mod ,  only : readrestart
   use test_mod,         only: set_test_initial_conditions, compute_test_forcing
 #endif
@@ -1157,6 +1160,10 @@ contains
       endif
 
       call vertical_remap(hybrid,elem,hvcoord,dt_remap,tl%np1,np1_qdp,nets_in,nete_in)
+#ifdef MODEL_THETA_L
+      ! test particles of the PartMC coupling: take the layers of the remapped state
+      call pmc_remap(elem, tl%np1)
+#endif
     elseif(prim_step_type == 2) then
       ! This time stepping routine permits the vertical remap time
       ! step to be shorter than the tracer transport time step.
@@ -1396,6 +1403,10 @@ contains
                 ! not tracers.
                 call vertical_remap(hybrid, elem, hvcoord, dt_remap, tl%np1, -1, nets, nete)
              end if
+#ifdef MODEL_THETA_L
+             ! test particles of the PartMC coupling: take the layers of the remapped state
+             call pmc_remap(elem, tl%np1)
+#endif
              observe = .true.
           end if
        end if

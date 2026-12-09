@@ -20,14 +20,22 @@ module pmc_particle_mod
   ! every cell stays so in expectation.
   !
   ! Vertical motion: none between vertical remaps, because the layers are material
-  ! surfaces. When the cell masses at the start of a step differ from those at the end of
-  ! the previous step (a vertical remap, or forcing), the particle keeps its place in the
-  ! cumulative air mass of its cell column and takes the layer that holds that place.
+  ! surfaces. At a vertical remap (pmc_remap, called by the driver) the particle keeps its
+  ! place in the cumulative air mass of its cell column and takes the layer that holds
+  ! that place. When the physics changes the layer masses (water vapour), the particle
+  ! keeps its layer and its place in it, as the tracer masses of the host model do.
   !
   ! Particles are created on the first call: a Poisson number in each cell and layer with
-  ! mean pmc_npart times the cell mass over the global mean cell mass (a uniform mixing
-  ! ratio). Statistics of the counts against the air mass are printed every pmc_stat_freq
-  ! steps.
+  ! mean pmc_npart times the cell's reference air mass over its global mean (a uniform
+  ! mixing ratio). The reference air mass is the total mass of the dynamics (pmc_ref = 0)
+  ! or the dry air mass (pmc_ref = 1). Statistics of the counts against the reference
+  ! mass are printed every pmc_stat_freq steps, for the state at the start of a step. With
+  ! pmc_ref = 1, pmc_stat_freq must be a multiple of dt_tracer_factor, so that the water
+  ! vapour belongs to the same time as the layer masses.
+  !
+  ! Every particle remembers where it started. The distance from there, on the sphere and
+  ! in pressure, is printed with the statistics: in a prescribed flow that returns all air
+  ! to its starting point this is the error of the path.
   !
   ! No horizontal OpenMP threading. Particles that leave the elements of this MPI task
   ! are sent to the task that owns the element they enter.
@@ -40,9 +48,10 @@ module pmc_particle_mod
   ! each pair is moved in each way, and the distance between the two is printed.
   !
   use bndry_mod,          only: bndry_exchangev
-  use control_mod,        only: pmc_nc, pmc_npart, pmc_stat_freq, pmc_transport
+  use control_mod,        only: pmc_nc, pmc_npart, pmc_stat_freq, pmc_transport, pmc_ref, &
+       pmc_out_freq, pmc_ret_cmax, use_moisture
   use derivative_mod,     only: subcell_integration
-  use dimensions_mod,     only: np, nlev, nelemd, nelem, ne
+  use dimensions_mod,     only: np, nlev, nelemd, nelem, ne, qsize
   use edge_mod,           only: edge_g, edgevpack_nlyr
   use element_mod,        only: element_t
   use hybrid_mod,         only: hybrid_t
@@ -57,7 +66,7 @@ module pmc_particle_mod
   private
   save
 
-  public :: pmc_step
+  public :: pmc_step, pmc_remap
 
   ! particles of this task
   integer :: npart = 0
@@ -65,6 +74,9 @@ module pmc_particle_mod
   real (kind=real_kind), allocatable :: p_x(:), p_y(:), p_s(:)
   real (kind=real_kind), allocatable :: p_tau(:)  ! fraction of the step already done
   real (kind=real_kind), allocatable :: p_id(:)   ! unique label
+  ! where the particle started: position on the unit sphere, and the air mass above it
+  ! per unit area in its cell column (Pa)
+  real (kind=real_kind), allocatable :: p_r0(:,:), p_c0(:)
 
   ! across each element edge (1 south, 2 east, 3 north, 4 west): the task that owns the
   ! neighbour, its element index there, which of its edges is shared, and whether the
@@ -73,7 +85,7 @@ module pmc_particle_mod
   logical, allocatable :: nbr_rev(:,:)
 
   ! neighbouring tasks, and outgoing particles for each
-  integer, parameter :: nrec = 9
+  integer, parameter :: nrec = 13
   type sendbuf_t
      real (kind=real_kind), allocatable :: d(:,:)   ! (nrec, capacity)
      integer :: n = 0
@@ -83,6 +95,9 @@ module pmc_particle_mod
   type (sendbuf_t), allocatable :: sbuf(:)
 
   real (kind=real_kind), allocatable :: mass_end(:,:,:,:)  ! cell masses, end of last step
+  real (kind=real_kind), allocatable :: refmass(:,:,:,:)   ! reference air mass of the cells
+  real (kind=real_kind), allocatable :: area(:,:,:)        ! cell areas on the unit sphere
+  real (kind=real_kind), allocatable :: xyz(:,:,:,:)       ! GLL nodes on the unit sphere
   ! for pmc_transport = 2: the GLL points, and the displacement over the step in the
   ! reference coordinates of the element at the GLL nodes, (np,np,2,nlev,nelemd)
   real (kind=real_kind) :: gp(np)
@@ -114,32 +129,55 @@ contains
     real (kind=real_kind), intent(in) :: dt
 
     type (quadrature_t) :: gll
-    real (kind=real_kind) :: vm(np,np,2)
-    integer :: ie, k
+    real (kind=real_kind) :: vm(np,np,2), one(np,np)
+    integer :: ie, k, a, b
+    logical :: due
 
     if (pmc_npart <= 0 .and. pmc_transport /= 3) return
     if (pmc_nc <= 0) call abortmp('pmc particles need pmc_nc > 0')
     if (nets /= 1 .or. nete /= nelemd) &
          call abortmp('pmc particles: horizontal threading is not supported')
 
+    due = .false.
+    if (pmc_stat_freq > 0) due = (mod(nstep, pmc_stat_freq) == 0)
     if (.not. started) then
-       allocate(mass_end(pmc_nc,pmc_nc,nlev,nelemd))
-       if (pmc_transport >= 2) then
-          allocate(disp(np,np,2,nlev,nelemd))
-          gll = gausslobatto(np)
-          gp = gll%points
-          deallocate(gll%points, gll%weights)
-       end if
+       allocate(mass_end(pmc_nc,pmc_nc,nlev,nelemd), refmass(pmc_nc,pmc_nc,nlev,nelemd), &
+            area(pmc_nc,pmc_nc,nelemd), xyz(3,np,np,nelemd))
+       gll = gausslobatto(np)
+       gp = gll%points
+       deallocate(gll%points, gll%weights)
+       if (pmc_transport >= 2) allocate(disp(np,np,2,nlev,nelemd))
+       one = 1
+       do ie = 1, nelemd
+          area(:,:,ie) = subcell_integration(one, np, pmc_nc, elem(ie)%metdet)
+          do b = 1, np
+             do a = 1, np
+                xyz(1,a,b,ie) = cos(elem(ie)%spherep(a,b)%lat)*cos(elem(ie)%spherep(a,b)%lon)
+                xyz(2,a,b,ie) = cos(elem(ie)%spherep(a,b)%lat)*sin(elem(ie)%spherep(a,b)%lon)
+                xyz(3,a,b,ie) = sin(elem(ie)%spherep(a,b)%lat)
+             end do
+          end do
+       end do
        call topology_init(elem, hybrid)
+       call reference_mass(elem, n0)
        if (pmc_transport == 3) then
           call create_pairs(elem)
        else
           call create_particles(hybrid)
-          call statistics(hybrid, smf_mass0)
+          call statistics(hybrid, refmass)
        end if
+       call set_start()
        started = .true.
-    else
-       call rebin()
+    else if (due .and. pmc_transport /= 3) then
+       ! the counts against the reference mass at the start of this step
+       call reference_mass(elem, n0)
+       call statistics(hybrid, refmass)
+    end if
+    if (pmc_out_freq > 0 .and. pmc_transport /= 3) then
+       if (mod(nstep, pmc_out_freq) == 0) then
+          if (.not. due) call reference_mass(elem, n0)
+          call write_cells(elem)
+       end if
     end if
 
     if (pmc_transport >= 2) then
@@ -165,14 +203,96 @@ contains
     nstep = nstep + 1
     if (pmc_stat_freq > 0) then
        if (mod(nstep, pmc_stat_freq) == 0) then
-          if (pmc_transport == 3) then
-             call pair_statistics(elem, hybrid)
-          else
-             call statistics(hybrid, mass_end)
-          end if
+          if (pmc_transport == 3) call pair_statistics(hybrid)
+          call return_statistics(hybrid)
        end if
     end if
   end subroutine pmc_step
+
+
+  subroutine pmc_remap(elem, nt)
+    ! call after a vertical remap has put the layers of time level nt back on the
+    ! reference levels: the particles take the layers that now hold them
+
+    type (element_t), intent(in) :: elem(:)
+    integer,          intent(in) :: nt
+
+    real (kind=real_kind), allocatable :: mnew(:,:,:,:)
+    integer :: ie, k
+
+    if (.not. started) return
+    allocate(mnew(pmc_nc,pmc_nc,nlev,nelemd))
+    do ie = 1, nelemd
+       do k = 1, nlev
+          mnew(:,:,k,ie) = subcell_integration(elem(ie)%state%dp3d(:,:,k,nt), np, &
+               pmc_nc, elem(ie)%metdet)
+       end do
+    end do
+    call rebin(mnew)
+    mass_end = mnew
+    deallocate(mnew)
+  end subroutine pmc_remap
+
+
+  subroutine reference_mass(elem, nt)
+    ! refmass: the air mass of each cell and layer at time level nt that the particle
+    ! numbers are compared with: all of it, or the dry air
+
+    type (element_t), intent(in) :: elem(:)
+    integer,          intent(in) :: nt
+
+    integer :: ie, k
+
+    if (pmc_ref == 1 .and. .not. (use_moisture .and. qsize >= 1)) &
+         call abortmp('pmc_ref = 1 needs water vapour as the first tracer')
+    do ie = 1, nelemd
+       do k = 1, nlev
+          if (pmc_ref == 1) then
+             refmass(:,:,k,ie) = subcell_integration(elem(ie)%state%dp3d(:,:,k,nt) &
+                  *(1 - elem(ie)%state%Q(:,:,k,1)), np, pmc_nc, elem(ie)%metdet)
+          else
+             refmass(:,:,k,ie) = subcell_integration(elem(ie)%state%dp3d(:,:,k,nt), np, &
+                  pmc_nc, elem(ie)%metdet)
+          end if
+       end do
+    end do
+  end subroutine reference_mass
+
+
+  subroutine position(p, r)
+    ! where particle p is on the unit sphere, by interpolation from the GLL nodes
+
+    integer,               intent(in)  :: p
+    real (kind=real_kind), intent(out) :: r(3)
+
+    real (kind=real_kind) :: lx(np), ly(np)
+    integer :: a, b
+
+    call lagrange(-1 + 2*((p_i(p) - 1) + p_x(p))/pmc_nc, lx)
+    call lagrange(-1 + 2*((p_j(p) - 1) + p_y(p))/pmc_nc, ly)
+    r = 0
+    do b = 1, np
+       do a = 1, np
+          r = r + lx(a)*ly(b)*xyz(:,a,b,p_ie(p))
+       end do
+    end do
+    r = r/sqrt(sum(r*r))
+  end subroutine position
+
+
+  subroutine set_start()
+    ! record where every particle starts (the cell masses are those of smf_mass0)
+
+    real (kind=real_kind) :: above
+    integer :: p
+
+    do p = 1, npart
+       call position(p, p_r0(:,p))
+       above = sum(smf_mass0(p_i(p),p_j(p),1:p_k(p)-1,p_ie(p)))
+       p_c0(p) = (above + p_s(p)*smf_mass0(p_i(p),p_j(p),p_k(p),p_ie(p))) &
+            /area(p_i(p),p_j(p),p_ie(p))
+    end do
+  end subroutine set_start
 
 
   subroutine topology_init(elem, hybrid)
@@ -260,7 +380,7 @@ contains
     integer :: ie, i, j, k, n, m, ierr, nseed
     integer, allocatable :: seed(:)
 
-    mloc = sum(smf_mass0)
+    mloc = sum(refmass)
     call MPI_Allreduce(mloc, mglob, 1, MPIreal_t, MPI_SUM, hybrid%par%comm, ierr)
     cnum = pmc_npart*(real(nelem, real_kind)*pmc_nc*pmc_nc*nlev)/mglob
 
@@ -277,7 +397,7 @@ contains
        do k = 1, nlev
           do j = 1, pmc_nc
              do i = 1, pmc_nc
-                lam = cnum*smf_mass0(i,j,k,ie)
+                lam = cnum*refmass(i,j,k,ie)
                 n = poisson(lam)
                 call reserve(npart + n)
                 do m = 1, n
@@ -378,6 +498,8 @@ contains
     call grow_real(p_s)
     call grow_real(p_tau)
     call grow_real(p_id)
+    call grow_real(p_c0)
+    call grow_real2(p_r0)
 
   contains
 
@@ -397,12 +519,22 @@ contains
       call move_alloc(t, a)
     end subroutine grow_real
 
+    subroutine grow_real2(a)
+      real (kind=real_kind), allocatable, intent(inout) :: a(:,:)
+      real (kind=real_kind), allocatable :: t(:,:)
+      allocate(t(3,newcap))
+      if (npart > 0) t(:,1:npart) = a(:,1:npart)
+      call move_alloc(t, a)
+    end subroutine grow_real2
+
   end subroutine reserve
 
 
-  subroutine rebin()
-    ! new layers for the particles of the cell columns whose layer masses changed since
-    ! the end of the previous step: keep the place in the cumulative mass of the column
+  subroutine rebin(mnew)
+    ! new layers for the particles of the cell columns whose layer masses mnew differ from
+    ! those at the end of the last step: keep the place in the cumulative mass of the column
+
+    real (kind=real_kind), intent(in) :: mnew(:,:,:,:)
 
     real (kind=real_kind), allocatable :: co(:,:,:,:), cn(:,:,:,:)
     logical :: changed(nelemd)
@@ -410,7 +542,7 @@ contains
     integer :: ie, i, j, k, p
 
     do ie = 1, nelemd
-       changed(ie) = any(mass_end(:,:,:,ie) /= smf_mass0(:,:,:,ie))
+       changed(ie) = any(mass_end(:,:,:,ie) /= mnew(:,:,:,ie))
     end do
     if (.not. any(changed)) return
 
@@ -420,7 +552,7 @@ contains
     do ie = 1, nelemd
        do k = 1, nlev
           co(k,:,:,ie) = co(k-1,:,:,ie) + mass_end(:,:,k,ie)
-          cn(k,:,:,ie) = cn(k-1,:,:,ie) + smf_mass0(:,:,k,ie)
+          cn(k,:,:,ie) = cn(k-1,:,:,ie) + mnew(:,:,k,ie)
        end do
     end do
 
@@ -430,7 +562,7 @@ contains
        i = p_i(p)
        j = p_j(p)
        k = p_k(p)
-       ! the column mass can change too (forcing): scale to the new column
+       ! a remap keeps the column mass, to rounding
        c = (co(k-1,i,j,ie) + p_s(p)*mass_end(i,j,k,ie))*(cn(nlev,i,j,ie)/co(nlev,i,j,ie))
        do while (k > 1)
           if (c >= cn(k-1,i,j,ie)) exit
@@ -442,7 +574,7 @@ contains
        end do
        p_k(p) = k
        p_s(p) = min(1.0_real_kind, max(0.0_real_kind, &
-            (c - cn(k-1,i,j,ie))/smf_mass0(i,j,k,ie)))
+            (c - cn(k-1,i,j,ie))/mnew(i,j,k,ie)))
     end do
     deallocate(co, cn)
   end subroutine rebin
@@ -845,6 +977,8 @@ contains
     p_s(to) = p_s(from)
     p_tau(to) = p_tau(from)
     p_id(to) = p_id(from)
+    p_r0(:,to) = p_r0(:,from)
+    p_c0(to) = p_c0(from)
   end subroutine copy_particle
 
 
@@ -862,7 +996,7 @@ contains
     b%n = b%n + 1
     b%d(:,b%n) = (/ real(p_ie(p), real_kind), real(p_i(p), real_kind), &
          real(p_j(p), real_kind), real(p_k(p), real_kind), p_x(p), p_y(p), p_s(p), &
-         p_tau(p), p_id(p) /)
+         p_tau(p), p_id(p), p_r0(1,p), p_r0(2,p), p_r0(3,p), p_c0(p) /)
   end subroutine pack_particle
 
 
@@ -899,6 +1033,8 @@ contains
           p_s(npart) = rbuf(7,m)
           p_tau(npart) = rbuf(8,m)
           p_id(npart) = rbuf(9,m)
+          p_r0(:,npart) = rbuf(10:12,m)
+          p_c0(npart) = rbuf(13,m)
        end do
        deallocate(rbuf)
     end do
@@ -912,45 +1048,25 @@ contains
   end subroutine exchange
 
 
-  subroutine pair_statistics(elem, hybrid)
+  subroutine pair_statistics(hybrid)
     ! pmc_transport = 3: how far apart the two particles of each pair are, on the sphere
     ! and in the vertical (in layers)
 
-    type (element_t), intent(in) :: elem(:)
     type (hybrid_t),  intent(in) :: hybrid
 
     real (kind=real_kind), allocatable :: loc(:,:,:), glob(:,:,:)
-    real (kind=real_kind) :: r(3), c(3,np,np), lx(np), ly(np), d, dk, s1, s2, dmax, sk
-    integer :: npair, p, ie, g, m, a, b, last, ierr, nsame
+    real (kind=real_kind) :: r(3), d, dk, s1, s2, dmax, sk
+    integer :: npair, p, g, m, ierr, nsame
 
     npair = nelem*nlev*npts
     ! (x, y, z on the unit sphere and layer plus fraction; flux or wind; pair)
     allocate(loc(4,2,npair), glob(4,2,npair))
     loc = 0
-    last = 0
     do p = 1, npart
-       ie = p_ie(p)
-       if (ie /= last) then
-          do b = 1, np
-             do a = 1, np
-                c(1,a,b) = cos(elem(ie)%spherep(a,b)%lat)*cos(elem(ie)%spherep(a,b)%lon)
-                c(2,a,b) = cos(elem(ie)%spherep(a,b)%lat)*sin(elem(ie)%spherep(a,b)%lon)
-                c(3,a,b) = sin(elem(ie)%spherep(a,b)%lat)
-             end do
-          end do
-          last = ie
-       end if
-       call lagrange(-1 + 2*((p_i(p) - 1) + p_x(p))/pmc_nc, lx)
-       call lagrange(-1 + 2*((p_j(p) - 1) + p_y(p))/pmc_nc, ly)
-       r = 0
-       do b = 1, np
-          do a = 1, np
-             r = r + lx(a)*ly(b)*c(:,a,b)
-          end do
-       end do
+       call position(p, r)
        g = nint(abs(p_id(p)))
        m = merge(1, 2, p_id(p) > 0)
-       loc(1:3,m,g) = r/sqrt(sum(r*r))
+       loc(1:3,m,g) = r
        loc(4,m,g) = p_k(p) - 1 + p_s(p)
     end do
     call MPI_Allreduce(loc, glob, size(loc), MPIreal_t, MPI_SUM, hybrid%par%comm, ierr)
@@ -1051,7 +1167,132 @@ contains
             ' max crossings, migrated, stuck, chi2 by cell in the lowest layer and in'// &
             ' the worst layer, that layer:', nstep, glob(9), chi2(1:5), bias, gmax, &
             chi2(6:7), kmax
+       ! by layer: the number over its expectation, and chi2 by cell
+       write(iulog,'(a,i7,500f8.4)') 'pmc layer ratio:', nstep, &
+            glob(10:9+nlev)/glob(10+nlev:9+2*nlev)
+       write(iulog,'(a,i7,500f8.4)') 'pmc layer chi2: ', nstep, &
+            glob(10+2*nlev:9+3*nlev)/(glob(5)/nlev)
     end if
   end subroutine statistics
+
+
+  subroutine return_statistics(hybrid)
+    ! How far every particle is from where it started: the distance on the sphere (km)
+    ! and the difference of the air mass above it per unit area (hPa). Particles moved by
+    ! the fluxes and by the interpolated wind are counted apart.
+
+    type (hybrid_t), intent(in) :: hybrid
+
+    integer, parameter :: nbin = 500     ! of log10(distance in km), from -5 to 5
+    real (kind=real_kind) :: loc(6+nbin,2), glob(6+nbin,2), lmax(2,2), gmax(2,2)
+    real (kind=real_kind) :: r(3), d, dp, above, q(2), acc
+    integer :: p, m, b, ierr, iq
+    character(len=6) :: how(2) = (/ 'fluxes', 'wind  ' /)
+
+    loc = 0
+    lmax = 0
+    do p = 1, npart
+       if (p_c0(p) > pmc_ret_cmax) cycle
+       if (pmc_transport == 2 .or. (pmc_transport == 3 .and. p_id(p) < 0)) then
+          m = 2
+       else
+          m = 1
+       end if
+       call position(p, r)
+       d = 2*asin(min(1.0_real_kind, sqrt(sum((r - p_r0(:,p))**2))/2))*rearth/1000
+       above = sum(mass_end(p_i(p),p_j(p),1:p_k(p)-1,p_ie(p)))
+       dp = ((above + p_s(p)*mass_end(p_i(p),p_j(p),p_k(p),p_ie(p))) &
+            /area(p_i(p),p_j(p),p_ie(p)) - p_c0(p))/100
+       loc(1,m) = loc(1,m) + 1
+       loc(2,m) = loc(2,m) + d
+       loc(3,m) = loc(3,m) + d*d
+       loc(4,m) = loc(4,m) + abs(dp)
+       loc(5,m) = loc(5,m) + dp*dp
+       loc(6,m) = loc(6,m) + dp
+       lmax(1,m) = max(lmax(1,m), d)
+       lmax(2,m) = max(lmax(2,m), abs(dp))
+       b = int((log10(max(d, 1e-5_real_kind)) + 5)*(nbin/10)) + 1
+       b = min(nbin, max(1, b))
+       loc(6+b,m) = loc(6+b,m) + 1
+    end do
+    call MPI_Allreduce(loc, glob, size(loc), MPIreal_t, MPI_SUM, hybrid%par%comm, ierr)
+    call MPI_Allreduce(lmax, gmax, size(lmax), MPIreal_t, MPI_MAX, hybrid%par%comm, ierr)
+
+    if (hybrid%masterthread) then
+       do m = 1, 2
+          if (glob(1,m) <= 0) cycle
+          ! median and 95th percentile of the distance from the histogram
+          q = 0
+          acc = 0
+          iq = 1
+          do b = 1, nbin
+             acc = acc + glob(6+b,m)
+             do while (iq <= 2)
+                if (acc < merge(0.5_real_kind, 0.95_real_kind, iq == 1)*glob(1,m)) exit
+                q(iq) = 10.0_real_kind**(-5 + (b - 0.5_real_kind)*10/nbin)
+                iq = iq + 1
+             end do
+          end do
+          write(iulog,'(a,a,a,i7,f14.0,5es11.3,4es11.3)') 'pmc return: ', how(m), &
+               ' step, particles, distance from the start (km) mean, rms, median, 95%,'// &
+               ' max, pressure difference (hPa) mean abs, rms, max abs, mean:', nstep, &
+               glob(1,m), glob(2,m)/glob(1,m), sqrt(glob(3,m)/glob(1,m)), q, gmax(1,m), &
+               glob(4,m)/glob(1,m), sqrt(glob(5,m)/glob(1,m)), gmax(2,m), &
+               glob(6,m)/glob(1,m)
+       end do
+    end if
+  end subroutine return_statistics
+
+
+  subroutine write_cells(elem)
+    ! Write the particle count and the reference mass of every cell and layer of this
+    ! task to pmc_cells_SSSSSSS_RRRRR.bin (step, task) in the run directory, as a stream:
+    !   nelemd, pmc_nc, nlev, nstep (integers), cnum
+    !   for each element: GlobalId; for its cells (i then j) the latitude and longitude of
+    !   the centre (radians), the area on the unit sphere and the surface geopotential;
+    !   the counts (integer) and the reference masses of the cells and layers
+
+    type (element_t), intent(in) :: elem(:)
+
+    integer, allocatable :: cnt(:,:,:,:)
+    real (kind=real_kind) :: geo(4,pmc_nc,pmc_nc), lx(np), ly(np), r(3)
+    integer :: p, ie, i, j, a, b, u
+    character(len=40) :: name
+
+    allocate(cnt(pmc_nc,pmc_nc,nlev,nelemd))
+    cnt = 0
+    do p = 1, npart
+       cnt(p_i(p),p_j(p),p_k(p),p_ie(p)) = cnt(p_i(p),p_j(p),p_k(p),p_ie(p)) + 1
+    end do
+    write(name,'(a,i7.7,a,i5.5,a)') 'pmc_cells_', nstep, '_', myrank, '.bin'
+    open(newunit=u, file=trim(name), access='stream', form='unformatted', status='replace')
+    write(u) nelemd, pmc_nc, nlev, nstep, cnum
+    do ie = 1, nelemd
+       do j = 1, pmc_nc
+          call lagrange(-1 + 2*(j - 0.5_real_kind)/pmc_nc, ly)
+          do i = 1, pmc_nc
+             call lagrange(-1 + 2*(i - 0.5_real_kind)/pmc_nc, lx)
+             r = 0
+             do b = 1, np
+                do a = 1, np
+                   r = r + lx(a)*ly(b)*xyz(:,a,b,ie)
+                end do
+             end do
+             r = r/sqrt(sum(r*r))
+             geo(1,i,j) = asin(r(3))
+             geo(2,i,j) = atan2(r(2), r(1))
+          end do
+       end do
+       geo(3,:,:) = area(:,:,ie)
+       geo(4,:,:) = subcell_integration(elem(ie)%state%phis, np, pmc_nc, elem(ie)%metdet) &
+            /area(:,:,ie)
+       write(u) elem(ie)%GlobalId
+       write(u) geo
+       write(u) cnt(:,:,:,ie)
+       write(u) refmass(:,:,:,ie)
+    end do
+    close(u)
+    deallocate(cnt)
+  end subroutine write_cells
 
 end module pmc_particle_mod
