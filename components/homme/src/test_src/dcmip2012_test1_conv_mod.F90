@@ -403,6 +403,8 @@ contains
        ! field.
        u = u + cos(pi*time/tau_topo)*u_topo_fac*(1 - ztaper)*cos(lat)
     end if
+    ! 3h has the wind of 3e, with its part near the surface (as in exact_wind)
+    if (test_minor == 'h') u = u - cos(pi*time/tau_h)*(u0_h/two)*(1 - ztaper)*cos(lat)
 
     if (time > 0) then
        q1 = 0; q2 = 0; q3 = 0; q4 = 0
