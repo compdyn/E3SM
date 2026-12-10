@@ -3,6 +3,7 @@ module dcmip2012_test1_conv_mod
   ! Based on DCMIP 2012 tests 1-1,2,3.
 
   use parallel_mod,       only: abortmp
+  use control_mod,        only: pmc_low_tracers
   ! Use physical constants consistent with HOMME
   use physical_constants, only: a => rearth0, Rd => Rgas, g, cp, pi => dd_pi, p0
 
@@ -290,7 +291,7 @@ contains
 
     real(rt) :: r, height, zs, zetam, ztaper, rho0, z_q_shape, ptop, ptop_t, &
          &      c0, fl, fl_lat, gz, gz_z, fz, fz_z, delta, lambdam_t, u_topo_fac, &
-         &      u0_topo, tau_topo
+         &      u0_topo, tau_topo, qb, qt, hb, ht
     logical :: ps_timedep
 
     if (cfv /= 0)         call abortmp('test1_conv_advection_orography does not support cfv != 0')
@@ -408,13 +409,25 @@ contains
        return
     end if
 
-    z_q_shape = 0.5d0*(1 - cos(2*pi*(z - zbot_q)/(ztop - zbot_q)))
-    if (z < zbot_q .or. z > ztop) z_q_shape = zero
+    ! bottom and top of the smooth tracers (qb, qt), and of the layer of tests e and h and the
+    ! discontinuous tracer (hb, ht)
+    qb = zbot_q; qt = ztop; hb = z1_h; ht = z2_h
+    if (pmc_low_tracers > 0) then
+       qb = zero; qt = 2*ztop_t
+       if (test_minor == 'e' .or. test_minor == 'h') then
+          hb = qb; ht = qt
+       else
+          hb = 500.d0; ht = 3500.d0
+       end if
+    end if
+
+    z_q_shape = 0.5d0*(1 - cos(2*pi*(z - qb)/(qt - qb)))
+    if (z < qb .or. z > qt) z_q_shape = zero
 
     select case(test_minor)
     case('e', 'h')
-       if (height < z2_h .and. height > z1_h) then
-          q1 = 0.5d0 * (one + cos(2.d0*pi*(z-z0_h)/(z2_h-z1_h)))
+       if (height < ht .and. height > hb) then
+          q1 = 0.5d0 * (one + cos(2.d0*pi*(z-0.5d0*(hb+ht))/(ht-hb)))
        else
           q1 = zero
        end if
@@ -428,10 +441,10 @@ contains
        q4 = z_q_shape * get_2d_correlated_cosine_bells(lon - lon_offset, lat)
        ! Tracer discontinuous in 3D.
        q3 = qsc_min
-       delta = z2_h - z1_h
-       if ( (z >= z1_h                .and. z <= z1_h + 0.25d0*delta) .or. &
-            (z >= z1_h + 0.4d0 *delta .and. z <= z2_h - 0.4d0 *delta) .or. &
-            (z <= z2_h                .and. z >= z2_h - 0.25d0*delta)) then
+       delta = ht - hb
+       if ( (z >= hb                .and. z <= hb + 0.25d0*delta) .or. &
+            (z >= hb + 0.4d0 *delta .and. z <= ht - 0.4d0 *delta) .or. &
+            (z <= ht                .and. z >= ht - 0.25d0*delta)) then
           q3 = get_2d_slotted_cylinders(lon - lon_offset, lat)
        end if
     end select
@@ -675,7 +688,7 @@ contains
     ! exact solution at that time instead (test1_conv_exact_tracers).
     now = tl%nstep*tstep
     per = test1_conv_period(test_case)
-    midway = subnum == 1 .and. abs(now/per - nint(now/per)) > 1.d-9
+    midway = subnum == 1 .and. (abs(now/per - nint(now/per)) > 1.d-9 .or. pmc_low_tracers > 0)
 
     linf_num = 0
     linf_den = 0

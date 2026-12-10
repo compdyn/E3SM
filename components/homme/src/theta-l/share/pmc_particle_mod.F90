@@ -22,13 +22,15 @@ module pmc_particle_mod
   ! Vertical motion: the layers are material surfaces between vertical remaps, so a
   ! particle stays in its layer. With pmc_vorder = 1 it also keeps its place s in the
   ! layer, and all particles of a cell and layer move with the mass flux of the layer.
-  ! With pmc_vorder = 2 (the default) the mass flux varies linearly across the layer: at
+  ! With pmc_vorder = 2 the mass flux varies linearly across the layer: at
   ! the place s it is the flux of the layer plus (s - 1/2) times the difference between
   ! the bottom and the top of the layer (layer_shear), which comes from the fluxes of the
   ! layers below and above. Where this difference converges, s changes at the rate that
   ! keeps the air of the layer uniformly distributed over s (cell_path_rho). With
   ! pmc_vorder = 3 the difference is limited, so that the velocity at the top and at the
   ! bottom of the layer stays between the means of the layer and of its neighbour.
+  ! With pmc_vorder = 4 (the default) the mass flux is a parabola in s whose mean is the flux of the
+  ! layer (face_parabola).
   ! At a vertical remap (pmc_remap, called by the driver) the particle keeps its
   ! place in the cumulative air mass of its cell column and takes the layer that holds
   ! that place. When the physics changes the water vapour and the model puts the layers
@@ -69,7 +71,7 @@ module pmc_particle_mod
   use bndry_mod,          only: bndry_exchangev
   use control_mod,        only: pmc_nc, pmc_npart, pmc_stat_freq, pmc_transport, pmc_ref, &
        pmc_out_freq, pmc_ret_cmax, pmc_order, pmc_vorder, pmc_flux_check, use_moisture, &
-       test_case, prescribed_wind, pmc_mix_tau, pmc_mix, pmc_tag
+       test_case, prescribed_wind, pmc_mix_tau, pmc_mix, pmc_tag, pmc_low_tracers
   use derivative_mod,     only: subcell_integration
   use dimensions_mod,     only: np, nlev, nelemd, nelem, ne, qsize
   use edge_mod,           only: edge_g, edgevpack_nlyr
@@ -145,6 +147,9 @@ module pmc_particle_mod
   real (kind=real_kind), allocatable :: disp(:,:,:,:,:)
   ! pmc_vorder = 2: the same displacement at the bottom of each layer minus that at its top
   real (kind=real_kind), allocatable :: dslp(:,:,:,:,:)
+  ! pmc_vorder = 4: the factors of (s - 1/2)^2 - 1/12 in the displacement and in the mass that
+  ! enters a cell through each face per unit of s, with the shapes of dslp and shear
+  real (kind=real_kind), allocatable :: dcur(:,:,:,:,:), curv(:,:,:,:,:)
   ! pmc_vorder = 2: the mass that enters a cell through each face per unit of s, at the
   ! bottom of the layer minus at its top (layer_shear), (pmc_nc,pmc_nc,4,nlev,nelemd)
   real (kind=real_kind), allocatable :: shear(:,:,:,:,:)
@@ -184,7 +189,8 @@ contains
 
     type (quadrature_t) :: gll
     real (kind=real_kind) :: vm(np,np,2), one(np,np), dpk(np,np), dist(np,np)
-    integer :: ie, k, a, b, ka, kb
+    real (kind=real_kind) :: hcol(nlev), gcol(nlev), qcol(nlev)
+    integer :: ie, k, a, b, c, ka, kb
     logical :: due
 
     if (pmc_npart <= 0 .and. pmc_transport /= 3) return
@@ -216,6 +222,11 @@ contains
        if (pmc_vorder >= 2) then
           allocate(shear(pmc_nc,pmc_nc,4,nlev,nelemd))
           shear = 0
+          if (pmc_vorder == 4) then
+             allocate(curv(pmc_nc,pmc_nc,4,nlev,nelemd))
+             curv = 0
+             if (pmc_transport >= 2) allocate(dcur(np,np,2,nlev,nelemd))
+          end if
        end if
        one = 1
        do ie = 1, nelemd
@@ -262,7 +273,7 @@ contains
              disp(:,:,2,k,ie) = (elem(ie)%Dinv(:,:,2,1)*vm(:,:,1) &
                   + elem(ie)%Dinv(:,:,2,2)*vm(:,:,2))*(scale_factor_inv*dt)
           end do
-          if (pmc_vorder >= 2) then
+          if (pmc_vorder == 2 .or. pmc_vorder == 3) then
              ! difference across each layer, from the layers above and below (the layer
              ! itself where one of them is missing), as in face_shear
              do k = 1, nlev
@@ -278,6 +289,17 @@ contains
                         dslp(:,:,a,k,ie) = limited(dslp(:,:,a,k,ie), &
                         disp(:,:,a,k,ie) - disp(:,:,a,ka,ie), &
                         disp(:,:,a,kb,ie) - disp(:,:,a,k,ie))
+                end do
+             end do
+          else if (pmc_vorder == 4) then
+             do b = 1, np
+                do c = 1, np
+                   hcol = (elem(ie)%state%dp3d(c,b,:,n0) + elem(ie)%state%dp3d(c,b,:,nt))/2
+                   do a = 1, 2
+                      call face_parabola(nlev, disp(c,b,a,:,ie)*hcol, hcol, gcol, qcol)
+                      dslp(c,b,a,:,ie) = gcol/hcol
+                      dcur(c,b,a,:,ie) = qcol/hcol
+                   end do
                 end do
              end do
           end if
@@ -330,12 +352,14 @@ contains
     ! smf_flux + (s - 1/2) shear. It comes from the fluxes of the layers above and below
     ! and from the thickness of the layers on the face (face_shear), which is the mean of
     ! the two ends of the step. The two cells that share a face hold opposite values, as
-    ! for smf_flux, also on an element edge.
+    ! for smf_flux, also on an element edge. With pmc_vorder = 4 the mass that enters per
+    ! unit of s has the further part ((s - 1/2)^2 - 1/12) curv (face_parabola).
 
     type (element_t), intent(in) :: elem(:)
     integer,          intent(in) :: n0, nt
 
     real (kind=real_kind) :: hx(0:pmc_nc,pmc_nc,nlev), hy(pmc_nc,0:pmc_nc,nlev)
+    real (kind=real_kind) :: g(nlev), q(nlev)
     integer :: ie, i, j, k
     logical :: lim
 
@@ -347,6 +371,21 @@ contains
        end do
        do j = 1, pmc_nc
           do i = 1, pmc_nc
+             if (pmc_vorder == 4) then
+                call face_parabola(nlev, smf_flux(i,j,1,:,ie), hy(i,j-1,:), g, q)
+                shear(i,j,1,:,ie) = g
+                curv(i,j,1,:,ie) = q
+                call face_parabola(nlev, smf_flux(i,j,2,:,ie), hx(i,j,:), g, q)
+                shear(i,j,2,:,ie) = g
+                curv(i,j,2,:,ie) = q
+                call face_parabola(nlev, smf_flux(i,j,3,:,ie), hy(i,j,:), g, q)
+                shear(i,j,3,:,ie) = g
+                curv(i,j,3,:,ie) = q
+                call face_parabola(nlev, smf_flux(i,j,4,:,ie), hx(i-1,j,:), g, q)
+                shear(i,j,4,:,ie) = g
+                curv(i,j,4,:,ie) = q
+                cycle
+             end if
              call face_shear(nlev, smf_flux(i,j,1,:,ie), hy(i,j-1,:), lim, shear(i,j,1,:,ie))
              call face_shear(nlev, smf_flux(i,j,2,:,ie), hx(i,j,:), lim, shear(i,j,2,:,ie))
              call face_shear(nlev, smf_flux(i,j,3,:,ie), hy(i,j,:), lim, shear(i,j,3,:,ie))
@@ -1495,7 +1534,7 @@ contains
 
     real (kind=real_kind), parameter :: tol = 1e-12_real_kind
     real (kind=real_kind) :: f(4), c(4), m0, dm, mt, x, y, tau, sig, sig_end, tau0
-    real (kind=real_kind) :: s, sh(4), g0(2), dg(2)
+    real (kind=real_kind) :: s, sh(4,2), g0(2), dg(2)
     integer :: ie, i, j, k, it, e, nzero
     logical :: fail
 
@@ -1529,7 +1568,8 @@ contains
              g0 = smf_grad0(i,j,:,k,ie)
              dg = smf_grad1(i,j,:,k,ie) - smf_grad0(i,j,:,k,ie)
           end if
-          if (pmc_vorder >= 2) sh = shear(i,j,:,k,ie)
+          if (pmc_vorder >= 2) sh(:,1) = shear(i,j,:,k,ie)
+          if (pmc_vorder == 4) sh(:,2) = curv(i,j,:,k,ie)
           call cell_path_rho(f, c, m0, dm, g0, dg, sh, x, y, s, tau, e, fail)
           sig = tau - tau0
        else
@@ -1757,17 +1797,17 @@ contains
     !   2. (-dg(1) (x^2-x)/2, -dg(2) (y^2-y)/2), which has no normal component on the
     !      faces. With it the divergence of 1 and 2 is minus the change of rho during the
     !      step at every point of the cell;
-    !   3. (s - 1/2) times the flux that is linear between opposite faces and has the
-    !      values sh on them (inward, in the order of f: face_shear). It adds nothing to
-    !      the flux of the whole layer. Its divergence, -(s - 1/2) sum(sh), is balanced
-    !      by the motion across the layer,
-    !        rho ds/dtau = -sum(sh) s (1 - s)/2,
+    !   3. with q = s - 1/2, the flux that is linear between opposite faces and has the
+    !      values q sh(:,1) + (q^2 - 1/12) sh(:,2) on them (inward, in the order of f:
+    !      face_shear, face_parabola). It adds nothing to the flux of the whole layer. Its
+    !      divergence is balanced by the motion across the layer,
+    !        rho ds/dtau = -s (1 - s) (sum(sh(:,1))/2 + q sum(sh(:,2))/3),
     !      which is zero at the top and at the bottom of the layer.
     ! Particles that are distributed as rho over the cell and uniformly over s at the
     ! start of the step are so at every tau. The particle moves with the mass flux divided
     ! by rho, from (x,y,s) at tau until tau = 1 or until it leaves the cell through face e.
 
-    real (kind=real_kind), intent(in)    :: f(4), c(4), m0, dm, g0(2), dg(2), sh(4)
+    real (kind=real_kind), intent(in)    :: f(4), c(4), m0, dm, g0(2), dg(2), sh(4,2)
     real (kind=real_kind), intent(inout) :: x, y, s, tau
     integer,               intent(out)   :: e
     logical,               intent(out)   :: fail
@@ -1781,10 +1821,12 @@ contains
     e = 0
     fail = .false.
     vmax = max(max(abs(f(4)), abs(f(2))) + max(abs(c(4)), abs(c(2))) + abs(c(3) - c(1))/4 &
-         + abs(dg(1))/8 + max(abs(sh(4)), abs(sh(2)))/2, &
+         + abs(dg(1))/8 + max(abs(sh(4,1)), abs(sh(2,1)))/2 &
+         + max(abs(sh(4,2)), abs(sh(2,2)))/6, &
          max(abs(f(1)), abs(f(3))) + max(abs(c(1)), abs(c(3))) + abs(c(2) - c(4))/4 &
-         + abs(dg(2))/8 + max(abs(sh(1)), abs(sh(3)))/2, &
-         abs(sh(1) + sh(2) + sh(3) + sh(4))/8)
+         + abs(dg(2))/8 + max(abs(sh(1,1)), abs(sh(3,1)))/2 &
+         + max(abs(sh(1,2)), abs(sh(3,2)))/6, &
+         abs(sum(sh(:,1)))/8 + abs(sum(sh(:,2)))/60)
     ! smallest density in the cell during the step
     rmin = min(m0 - (abs(g0(1)) + abs(g0(2)))/2, &
          m0 + dm - (abs(g0(1) + dg(1)) + abs(g0(2) + dg(2)))/2)
@@ -1882,7 +1924,7 @@ contains
   subroutine rk4_rho(f, c, m0, dm, g0, dg, sh, x, y, s, tau, h, x1, y1, s1)
     ! one Runge-Kutta step of length h (fraction of the dynamics step) with rho_vel
 
-    real (kind=real_kind), intent(in)  :: f(4), c(4), m0, dm, g0(2), dg(2), sh(4)
+    real (kind=real_kind), intent(in)  :: f(4), c(4), m0, dm, g0(2), dg(2), sh(4,2)
     real (kind=real_kind), intent(in)  :: x, y, s, tau, h
     real (kind=real_kind), intent(out) :: x1, y1, s1
 
@@ -1904,19 +1946,23 @@ contains
   subroutine rho_vel(f, c, m0, dm, g0, dg, sh, x, y, s, tau, u, v, w)
     ! velocity of cell_path_rho at (x,y,s) and tau: mass flux over density
 
-    real (kind=real_kind), intent(in)  :: f(4), c(4), m0, dm, g0(2), dg(2), sh(4)
+    real (kind=real_kind), intent(in)  :: f(4), c(4), m0, dm, g0(2), dg(2), sh(4,2)
     real (kind=real_kind), intent(in)  :: x, y, s, tau
     real (kind=real_kind), intent(out) :: u, v, w
 
-    real (kind=real_kind) :: rho, q
+    real (kind=real_kind) :: rho, q, q2
 
     call flux_vel(f, c, x, y, u, v)
     rho = m0 + tau*dm + (g0(1) + tau*dg(1))*(x - 0.5_real_kind) &
          + (g0(2) + tau*dg(2))*(y - 0.5_real_kind)
     q = s - 0.5_real_kind
-    u = (u + q*(sh(4)*(1 - x) - sh(2)*x) - dg(1)*(x*x - x)/2)/rho
-    v = (v + q*(sh(1)*(1 - y) - sh(3)*y) - dg(2)*(y*y - y)/2)/rho
-    w = -(sh(1) + sh(2) + sh(3) + sh(4))*s*(1 - s)/(2*rho)
+    q2 = q*q - 1.0_real_kind/12
+    u = (u + (q*sh(4,1) + q2*sh(4,2))*(1 - x) - (q*sh(2,1) + q2*sh(2,2))*x &
+         - dg(1)*(x*x - x)/2)/rho
+    v = (v + (q*sh(1,1) + q2*sh(1,2))*(1 - y) - (q*sh(3,1) + q2*sh(3,2))*y &
+         - dg(2)*(y*y - y)/2)/rho
+    w = -s*(1 - s)*((sh(1,1) + sh(2,1) + sh(3,1) + sh(4,1))/2 &
+         + q*(sh(1,2) + sh(2,2) + sh(3,2) + sh(4,2))/3)/rho
   end subroutine rho_vel
 
 
@@ -1952,6 +1998,72 @@ contains
        g(k) = h(k)*dc
     end do
   end subroutine face_shear
+
+
+  subroutine face_parabola(n, f, h, g, q)
+    ! As face_shear, with a parabola across each layer: the mass that crosses the face per
+    ! unit of s at the place s is f + (s - 1/2) g + ((s - 1/2)^2 - 1/12) q, and its mean over
+    ! the layer is f. The parabola is that of the displacement f/h with the values at the top
+    ! and the bottom of the layer. At an interface between layers this value is the derivative
+    ! of the polynomial of degree four through the cumulative f at five interfaces (the two
+    ! above and below, and at the ends of the column the nearest ones), limited to the range
+    ! between the two layers. It is the same for both layers, so the velocity is continuous.
+    ! At the top and the bottom of the column the value is limited so that the difference to
+    ! the layer is of the sign of the difference across the other half of the layer and at
+    ! most twice as large.
+
+    integer,               intent(in)  :: n
+    real (kind=real_kind), intent(in)  :: f(n), h(n)
+    real (kind=real_kind), intent(out) :: g(n), q(n)
+
+    real (kind=real_kind) :: z(0:n), d(n), e(0:n), dx(5), cf(5), a, b, t
+    integer :: i, j, k, m, first
+
+    if (n < 4) then
+       call face_shear(n, f, h, .false., g)
+       q = 0
+       return
+    end if
+    z(0) = 0
+    do k = 1, n
+       z(k) = z(k-1) + h(k)
+       d(k) = f(k)/h(k)
+    end do
+    do i = 0, n
+       first = min(max(i - 2, 0), n - 4)
+       ! distance of the five interfaces from i, and the mass that crosses between
+       do j = 1, 5
+          k = first + j - 1
+          dx(j) = z(k) - z(i)
+          cf(j) = 0
+          if (k > i) cf(j) = sum(f(i+1:k))
+          if (k < i) cf(j) = -sum(f(k+1:i))
+       end do
+       e(i) = 0
+       do j = 1, 5
+          if (first + j - 1 == i) cycle
+          t = cf(j)/dx(j)
+          do m = 1, 5
+             if (m == j .or. first + m - 1 == i) cycle
+             t = t*dx(m)/(dx(m) - dx(j))
+          end do
+          e(i) = e(i) + t
+       end do
+    end do
+    do i = 1, n - 1
+       e(i) = min(max(e(i), min(d(i), d(i+1))), max(d(i), d(i+1)))
+    end do
+    a = d(1) - e(1)
+    b = e(0) - d(1)
+    e(0) = d(1) + merge(sign(min(abs(b), 2*abs(a)), a), 0.0_real_kind, a*b > 0)
+    a = d(n) - e(n-1)
+    b = e(n) - d(n)
+    e(n) = d(n) + merge(sign(min(abs(b), 2*abs(a)), a), 0.0_real_kind, a*b > 0)
+    do k = 1, n
+       g(k) = h(k)*(e(k) - e(k-1))
+       q(k) = 3*h(k)*(e(k) + e(k-1) - 2*d(k))
+    end do
+  end subroutine face_parabola
 
 
   elemental function limited(dc, da, db) result(d)
@@ -2224,14 +2336,22 @@ contains
     integer,               intent(in)    :: k, ie
     real (kind=real_kind), intent(inout) :: s
 
-    real (kind=real_kind) :: m, z
+    real (kind=real_kind) :: m, z, g, q, sm
     integer :: i, j
 
     i = min(pmc_nc, max(1, int((xi + 1)/2*pmc_nc) + 1))
     j = min(pmc_nc, max(1, int((eta + 1)/2*pmc_nc) + 1))
     m = smf_mass0(i,j,k,ie) + (tau + dtau/2)*sum(smf_flux(i,j,:,k,ie))
     ! ds/dtau = -a s (1 - s) keeps s/(1 - s) exp(a tau)
-    z = exp(-sum(shear(i,j,:,k,ie))/(2*m)*dtau)
+    g = sum(shear(i,j,:,k,ie))/2
+    if (pmc_vorder == 4) then
+       ! a = g + q (s - 1/2), with s in the middle of this part of the step
+       q = sum(curv(i,j,:,k,ie))/3
+       z = exp(-(g + q*(s - 0.5_real_kind))/m*dtau/2)
+       sm = s*z/(1 - s + s*z)
+       g = g + q*(sm - 0.5_real_kind)
+    end if
+    z = exp(-g/m*dtau)
     s = s*z/(1 - s + s*z)
   end subroutine shift_s
 
@@ -2250,7 +2370,15 @@ contains
     call lagrange(xi, lx)
     call lagrange(eta, ly)
     u = 0
-    if (pmc_vorder >= 2) then
+    if (pmc_vorder == 4) then
+       q = s - 0.5_real_kind
+       do b = 1, np
+          do a = 1, np
+             u = u + lx(a)*ly(b)*(disp(a,b,:,k,ie) + q*dslp(a,b,:,k,ie) &
+                  + (q*q - 1.0_real_kind/12)*dcur(a,b,:,k,ie))
+          end do
+       end do
+    else if (pmc_vorder >= 2) then
        q = s - 0.5_real_kind
        do b = 1, np
           do a = 1, np
@@ -2700,7 +2828,9 @@ contains
     period = test1_conv_period(test_case)
     returned = abs(time/period - nint(time/period)) < 1.0e-6_real_kind .and. &
          nint(time/period) >= 1
-    cells = returned .and. pmc_transport /= 3
+    ! (not for the tracers near the surface, for which the exact values of all particles would
+    ! need their paths)
+    cells = returned .and. pmc_transport /= 3 .and. pmc_low_tracers == 0
     if (pmc_transport == 3) then
        total = real(nelem, real_kind)*nlev*npts
     else
@@ -2737,7 +2867,7 @@ contains
        pnow = ptop + depth(p)
        ! the values that the particle carries, and the exact ones where it is now
        call test1_conv_exact_tracers(test_case, 0.0_real_kind, p_r0(:,p), ptop + p_c0(p), qc)
-       if (returned) then
+       if (returned .and. pmc_low_tracers == 0) then
           call test1_conv_exact_tracers(test_case, 0.0_real_kind, r, pnow, qe)
        else
           call test1_conv_exact_tracers(test_case, time, r, pnow, qe)

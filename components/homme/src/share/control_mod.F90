@@ -136,6 +136,11 @@ module control_mod
 !                 1: the analytic wind at the floating layers, at the time of every Runge-Kutta
 !                 stage
 integer, public :: pmc_kin_wind = 1
+! pmc_low_tracers: tracers of the tests dcmip2012_test1_3[a-h]_conv. 0: between 2.5 and 12 km, as
+!                 in the test. 1: between the surface and 4 km, around the height of 2 km below
+!                 which the wind decreases to zero. The air below 2 km does not return, so the
+!                 errors at the end of the period are then also those against the exact solution.
+integer, public :: pmc_low_tracers = 0
  ! pmc_mix_tau:    > 0: test of the turbulent mixing of the particles between the layers,
  !                 without a physics package. The diffusivity in pressure is
  !                 (ps - ptop)^2 (1 - zeta^2)/(4 pmc_mix_tau), zeta = 2 (p - ptop)/(ps - ptop) - 1,
@@ -165,8 +170,10 @@ integer, public :: pmc_kin_wind = 1
  !                 across the layer, with the difference between the fluxes of the layers
  !                 above and below, and the particles move within the layer so that they
  !                 stay uniformly distributed over its air mass. 3: as 2, with the
- !                 difference limited (monotonized central limiter).
- integer, public :: pmc_vorder = 2
+ !                 difference limited (monotonized central limiter). 4: the mass flux is a
+ !                 parabola across the layer, continuous between the layers, with the fluxes
+ !                 of the two layers above and below.
+ integer, public :: pmc_vorder = 4
  ! pmc_dp_adjust:  how the water vapour change of the physics changes the air mass, and
  !                 what the test particles do then. 4: the model's own way, and the
  !                 particles follow the dry air. Where the surface pressure takes the
