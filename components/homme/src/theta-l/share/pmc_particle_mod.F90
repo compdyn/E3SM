@@ -167,6 +167,11 @@ module pmc_particle_mod
   ! every particle that is still under way then ends its step where it is
   logical :: force_stop = .false.
 
+  ! coefficients of the particle velocity in every cell, together in memory (pack_coef),
+  ! (ncoef,pmc_nc,pmc_nc,nlev,nelemd)
+  integer, parameter :: ncoef = 27
+  real (kind=real_kind), allocatable :: coef(:,:,:,:,:)
+
   integer, parameter :: max_cross = 10000   ! cell crossings of one particle in one step
   ! pmc_transport = 3: starting points of the pairs in the reference element; the label
   ! of a particle is plus (moved by the fluxes) or minus (by the interpolated wind) the
@@ -309,6 +314,7 @@ contains
        call layer_shear(elem, n0, nt)
        if (due .and. pmc_flux_check > 0) call edge_check(elem, hybrid, n0, nt)
     end if
+    if (pmc_order == 3 .or. pmc_vorder >= 2) call cell_coef()
     call t_startf('pmc_move_all')
     call move_all(hybrid)
     call t_stopf('pmc_move_all')
@@ -343,6 +349,42 @@ contains
        end if
     end if
   end subroutine pmc_step
+
+
+  subroutine cell_coef()
+    ! the coefficients of the particle velocity in every cell for this step
+
+    real (kind=real_kind) :: c(4), g0(2), dg(2), sh(4,2)
+    integer :: ie, i, j, k
+
+    if (.not. allocated(coef)) allocate(coef(ncoef,pmc_nc,pmc_nc,nlev,nelemd))
+    g0 = 0
+    dg = 0
+    c = 0
+    sh = 0
+    do ie = 1, nelemd
+       do k = 1, nlev
+          do j = 1, pmc_nc
+             do i = 1, pmc_nc
+                if (pmc_order /= 1) then
+                   c(1) = -6*smf_mom(i,j,1,k,ie)
+                   c(2) = -6*smf_mom(i,j,2,k,ie)
+                   c(3) = 6*smf_mom(i,j,3,k,ie)
+                   c(4) = 6*smf_mom(i,j,4,k,ie)
+                end if
+                if (pmc_order == 3) then
+                   g0 = smf_grad0(i,j,:,k,ie)
+                   dg = smf_grad1(i,j,:,k,ie) - smf_grad0(i,j,:,k,ie)
+                end if
+                if (pmc_vorder >= 2) sh(:,1) = shear(i,j,:,k,ie)
+                if (pmc_vorder == 4) sh(:,2) = curv(i,j,:,k,ie)
+                call pack_coef(smf_flux(i,j,:,k,ie), c, smf_mass0(i,j,k,ie), &
+                     sum(smf_flux(i,j,:,k,ie)), g0, dg, sh, coef(:,i,j,k,ie))
+             end do
+          end do
+       end do
+    end do
+  end subroutine cell_coef
 
 
   subroutine layer_shear(elem, n0, nt)
@@ -1533,8 +1575,7 @@ contains
     integer, intent(out) :: dest
 
     real (kind=real_kind), parameter :: tol = 1e-12_real_kind
-    real (kind=real_kind) :: f(4), c(4), m0, dm, mt, x, y, tau, sig, sig_end, tau0
-    real (kind=real_kind) :: s, sh(4,2), g0(2), dg(2)
+    real (kind=real_kind) :: f(4), c(4), dm, mt, x, y, s, tau, sig, sig_end, tau0
     integer :: ie, i, j, k, it, e, nzero
     logical :: fail
 
@@ -1550,29 +1591,19 @@ contains
     nzero = 0
 
     do it = 1, max_cross
-       f = smf_flux(i,j,:,k,ie)
-       c(1) = -6*smf_mom(i,j,1,k,ie)
-       c(2) = -6*smf_mom(i,j,2,k,ie)
-       c(3) = 6*smf_mom(i,j,3,k,ie)
-       c(4) = 6*smf_mom(i,j,4,k,ie)
-       if (pmc_order == 1) c = 0
-       m0 = smf_mass0(i,j,k,ie)
-       dm = f(1) + f(2) + f(3) + f(4)
-       mt = m0 + tau*dm
        if (pmc_order == 3 .or. pmc_vorder >= 2) then
           tau0 = tau
-          g0 = 0
-          dg = 0
-          sh = 0
-          if (pmc_order == 3) then
-             g0 = smf_grad0(i,j,:,k,ie)
-             dg = smf_grad1(i,j,:,k,ie) - smf_grad0(i,j,:,k,ie)
-          end if
-          if (pmc_vorder >= 2) sh(:,1) = shear(i,j,:,k,ie)
-          if (pmc_vorder == 4) sh(:,2) = curv(i,j,:,k,ie)
-          call cell_path_rho(f, c, m0, dm, g0, dg, sh, x, y, s, tau, e, fail)
+          call path_packed(coef(:,i,j,k,ie), x, y, s, tau, e, fail)
           sig = tau - tau0
        else
+          f = smf_flux(i,j,:,k,ie)
+          c(1) = -6*smf_mom(i,j,1,k,ie)
+          c(2) = -6*smf_mom(i,j,2,k,ie)
+          c(3) = 6*smf_mom(i,j,3,k,ie)
+          c(4) = 6*smf_mom(i,j,4,k,ie)
+          if (pmc_order == 1) c = 0
+          dm = f(1) + f(2) + f(3) + f(4)
+          mt = smf_mass0(i,j,k,ie) + tau*dm
           sig_end = (1 - tau)/mt*log1p_over(dm*(1 - tau)/mt)
           call cell_path_o2(f, c, sig_end, x, y, sig, e, fail)
           if (e /= 0) tau = min(1.0_real_kind, tau + mt*sig*expp_over(dm*sig))
@@ -1807,19 +1838,64 @@ contains
     ! start of the step are so at every tau. The particle moves with the mass flux divided
     ! by rho, from (x,y,s) at tau until tau = 1 or until it leaves the cell through face e.
 
+    ! pack_coef puts the data of the cell together for path_packed, which follows the path.
+
     real (kind=real_kind), intent(in)    :: f(4), c(4), m0, dm, g0(2), dg(2), sh(4,2)
     real (kind=real_kind), intent(inout) :: x, y, s, tau
     integer,               intent(out)   :: e
     logical,               intent(out)   :: fail
 
-    real (kind=real_kind), parameter :: tol = 1e-12_real_kind, hmax = 0.125_real_kind
-    integer, parameter :: max_sub = 1000, max_try = 200
-    real (kind=real_kind) :: vmax, rmin, h, x1, y1, s1, hlo, xlo, ylo, slo, hhi, xhi, yhi, shi
-    real (kind=real_kind) :: hm, xm, ym, sm, glo, ghi, u, v, w
-    integer :: sub, try, side, same
+    real (kind=real_kind) :: co(ncoef)
 
-    e = 0
-    fail = .false.
+    call pack_coef(f, c, m0, dm, g0, dg, sh, co)
+    call path_packed(co, x, y, s, tau, e, fail)
+  end subroutine cell_path_rho
+
+
+  subroutine pack_coef(f, c, m0, dm, g0, dg, sh, co)
+    ! The coefficients of the mass flux and the density of cell_path_rho as polynomials in x, y
+    ! and q = s - 1/2, in the order in which rho_vel uses them. The last one is the largest part of
+    ! the step in which a particle moves by at most hmax in x, y or s. It is zero where the density
+    ! is not positive everywhere in the cell during the step.
+
+    real (kind=real_kind), intent(in)  :: f(4), c(4), m0, dm, g0(2), dg(2), sh(4,2)
+    real (kind=real_kind), intent(out) :: co(ncoef)
+
+    real (kind=real_kind), parameter :: hmax = 0.125_real_kind
+    real (kind=real_kind) :: vmax, rmin
+
+    ! density: 1, x, y, and their changes during the step
+    co(1) = m0 - (g0(1) + g0(2))/2
+    co(2) = g0(1)
+    co(3) = g0(2)
+    co(4) = dm - (dg(1) + dg(2))/2
+    co(5) = dg(1)
+    co(6) = dg(2)
+    ! flux in x at x = 0 and at x = 1: 1, 2y - 1, q, q^2 - 1/12; then the part x^2 - x. The
+    ! values on a face are those of the neighbor with the opposite sign, to the last bit
+    co(7) = f(4)
+    co(8) = c(4)
+    co(9) = sh(4,1)
+    co(10) = sh(4,2)
+    co(11) = -f(2)
+    co(12) = c(2)
+    co(13) = -sh(2,1)
+    co(14) = -sh(2,2)
+    co(15) = c(3) - c(1) - dg(1)/2
+    ! flux in y at y = 0 and at y = 1, in the same way
+    co(16) = f(1)
+    co(17) = -c(1)
+    co(18) = sh(1,1)
+    co(19) = sh(1,2)
+    co(20) = -f(3)
+    co(21) = -c(3)
+    co(22) = -sh(3,1)
+    co(23) = -sh(3,2)
+    co(24) = c(4) - c(2) - dg(2)/2
+    ! flux in s: -s (1 - s) times (1, q)
+    co(25) = (sh(1,1) + sh(2,1) + sh(3,1) + sh(4,1))/2
+    co(26) = (sh(1,2) + sh(2,2) + sh(3,2) + sh(4,2))/3
+
     vmax = max(max(abs(f(4)), abs(f(2))) + max(abs(c(4)), abs(c(2))) + abs(c(3) - c(1))/4 &
          + abs(dg(1))/8 + max(abs(sh(4,1)), abs(sh(2,1)))/2 &
          + max(abs(sh(4,2)), abs(sh(2,2)))/6, &
@@ -1831,6 +1907,32 @@ contains
     rmin = min(m0 - (abs(g0(1)) + abs(g0(2)))/2, &
          m0 + dm - (abs(g0(1) + dg(1)) + abs(g0(2) + dg(2)))/2)
     if (rmin <= 0) then
+       co(ncoef) = 0
+    else if (vmax > hmax*rmin) then
+       co(ncoef) = hmax*rmin/vmax
+    else
+       co(ncoef) = 1
+    end if
+  end subroutine pack_coef
+
+
+  subroutine path_packed(co, x, y, s, tau, e, fail)
+    ! the path of cell_path_rho with the coefficients of pack_coef
+
+    real (kind=real_kind), intent(in)    :: co(ncoef)
+    real (kind=real_kind), intent(inout) :: x, y, s, tau
+    integer,               intent(out)   :: e
+    logical,               intent(out)   :: fail
+
+    real (kind=real_kind), parameter :: tol = 1e-12_real_kind
+    integer, parameter :: max_sub = 1000, max_try = 200
+    real (kind=real_kind) :: h, x1, y1, s1, hlo, xlo, ylo, slo, hhi, xhi, yhi, shi
+    real (kind=real_kind) :: hm, xm, ym, sm, glo, ghi, u, v, w
+    integer :: sub, try, side, same
+
+    e = 0
+    fail = .false.
+    if (co(ncoef) <= 0) then
        fail = .true.
        tau = 1
        return
@@ -1842,7 +1944,7 @@ contains
           return
        end if
        if (x <= 0 .or. x >= 1 .or. y <= 0 .or. y >= 1) then
-          call rho_vel(f, c, m0, dm, g0, dg, sh, x, y, s, tau, u, v, w)
+          call rho_vel(co, x, y, s, tau, u, v, w)
           if (y <= 0 .and. v < 0) e = 1
           if (x >= 1 .and. u > 0) e = 2
           if (y >= 1 .and. v > 0) e = 3
@@ -1850,8 +1952,8 @@ contains
           if (e /= 0) return
        end if
        h = 1 - tau
-       if (vmax*h > hmax*rmin) h = hmax*rmin/vmax
-       call rk4_rho(f, c, m0, dm, g0, dg, sh, x, y, s, tau, h, x1, y1, s1)
+       if (h > co(ncoef)) h = co(ncoef)
+       call rk4_rho(co, x, y, s, tau, h, x1, y1, s1)
        if (in_cell(x1, y1)) then
           x = x1
           y = y1
@@ -1875,7 +1977,7 @@ contains
           if (ghi <= tol) exit
           glo = face_side(e, xlo, ylo)
           if (glo >= -tol) then
-             call rho_vel(f, c, m0, dm, g0, dg, sh, xlo, ylo, slo, tau + hlo, u, v, w)
+             call rho_vel(co, xlo, ylo, slo, tau + hlo, u, v, w)
              if ((e == 1 .and. v < 0) .or. (e == 2 .and. u > 0) &
                   .or. (e == 3 .and. v > 0) .or. (e == 4 .and. u < 0)) then
                 hhi = hlo
@@ -1891,7 +1993,7 @@ contains
              same = 0
           end if
           if (hm <= hlo .or. hm >= hhi) exit
-          call rk4_rho(f, c, m0, dm, g0, dg, sh, x, y, s, tau, hm, xm, ym, sm)
+          call rk4_rho(co, x, y, s, tau, hm, xm, ym, sm)
           if (in_cell(xm, ym)) then
              hlo = hm
              xlo = xm
@@ -1918,51 +2020,46 @@ contains
     end do
     fail = .true.
     tau = 1
-  end subroutine cell_path_rho
+  end subroutine path_packed
 
 
-  subroutine rk4_rho(f, c, m0, dm, g0, dg, sh, x, y, s, tau, h, x1, y1, s1)
+  subroutine rk4_rho(co, x, y, s, tau, h, x1, y1, s1)
     ! one Runge-Kutta step of length h (fraction of the dynamics step) with rho_vel
 
-    real (kind=real_kind), intent(in)  :: f(4), c(4), m0, dm, g0(2), dg(2), sh(4,2)
-    real (kind=real_kind), intent(in)  :: x, y, s, tau, h
+    real (kind=real_kind), intent(in)  :: co(ncoef), x, y, s, tau, h
     real (kind=real_kind), intent(out) :: x1, y1, s1
 
     real (kind=real_kind) :: u(4), v(4), w(4)
 
-    call rho_vel(f, c, m0, dm, g0, dg, sh, x, y, s, tau, u(1), v(1), w(1))
-    call rho_vel(f, c, m0, dm, g0, dg, sh, x + h/2*u(1), y + h/2*v(1), s + h/2*w(1), &
-         tau + h/2, u(2), v(2), w(2))
-    call rho_vel(f, c, m0, dm, g0, dg, sh, x + h/2*u(2), y + h/2*v(2), s + h/2*w(2), &
-         tau + h/2, u(3), v(3), w(3))
-    call rho_vel(f, c, m0, dm, g0, dg, sh, x + h*u(3), y + h*v(3), s + h*w(3), &
-         tau + h, u(4), v(4), w(4))
+    call rho_vel(co, x, y, s, tau, u(1), v(1), w(1))
+    call rho_vel(co, x + h/2*u(1), y + h/2*v(1), s + h/2*w(1), tau + h/2, u(2), v(2), w(2))
+    call rho_vel(co, x + h/2*u(2), y + h/2*v(2), s + h/2*w(2), tau + h/2, u(3), v(3), w(3))
+    call rho_vel(co, x + h*u(3), y + h*v(3), s + h*w(3), tau + h, u(4), v(4), w(4))
     x1 = x + h/6*(u(1) + 2*u(2) + 2*u(3) + u(4))
     y1 = y + h/6*(v(1) + 2*v(2) + 2*v(3) + v(4))
     s1 = s + h/6*(w(1) + 2*w(2) + 2*w(3) + w(4))
   end subroutine rk4_rho
 
 
-  subroutine rho_vel(f, c, m0, dm, g0, dg, sh, x, y, s, tau, u, v, w)
+  pure subroutine rho_vel(co, x, y, s, tau, u, v, w)
     ! velocity of cell_path_rho at (x,y,s) and tau: mass flux over density
 
-    real (kind=real_kind), intent(in)  :: f(4), c(4), m0, dm, g0(2), dg(2), sh(4,2)
-    real (kind=real_kind), intent(in)  :: x, y, s, tau
+    real (kind=real_kind), intent(in)  :: co(ncoef), x, y, s, tau
     real (kind=real_kind), intent(out) :: u, v, w
 
-    real (kind=real_kind) :: rho, q, q2
+    real (kind=real_kind), parameter :: twelfth = 1.0_real_kind/12
+    real (kind=real_kind) :: r, q, q2, a, b
 
-    call flux_vel(f, c, x, y, u, v)
-    rho = m0 + tau*dm + (g0(1) + tau*dg(1))*(x - 0.5_real_kind) &
-         + (g0(2) + tau*dg(2))*(y - 0.5_real_kind)
+    r = 1/(co(1) + co(2)*x + co(3)*y + tau*(co(4) + co(5)*x + co(6)*y))
     q = s - 0.5_real_kind
-    q2 = q*q - 1.0_real_kind/12
-    u = (u + (q*sh(4,1) + q2*sh(4,2))*(1 - x) - (q*sh(2,1) + q2*sh(2,2))*x &
-         - dg(1)*(x*x - x)/2)/rho
-    v = (v + (q*sh(1,1) + q2*sh(1,2))*(1 - y) - (q*sh(3,1) + q2*sh(3,2))*y &
-         - dg(2)*(y*y - y)/2)/rho
-    w = -s*(1 - s)*((sh(1,1) + sh(2,1) + sh(3,1) + sh(4,1))/2 &
-         + q*(sh(1,2) + sh(2,2) + sh(3,2) + sh(4,2))/3)/rho
+    q2 = q*q - twelfth
+    a = 2*y - 1
+    b = 2*x - 1
+    u = ((1 - x)*(co(7) + a*co(8) + q*co(9) + q2*co(10)) &
+         + x*(co(11) + a*co(12) + q*co(13) + q2*co(14) + (x - 1)*co(15)))*r
+    v = ((1 - y)*(co(16) + b*co(17) + q*co(18) + q2*co(19)) &
+         + y*(co(20) + b*co(21) + q*co(22) + q2*co(23) + (y - 1)*co(24)))*r
+    w = -s*(1 - s)*(co(25) + q*co(26))*r
   end subroutine rho_vel
 
 
