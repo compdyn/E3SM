@@ -25,8 +25,9 @@ module dcmip2012_test1_conv_mod
   real(rt), parameter :: zero = 0.d0, one = 1.d0, two = 2.d0
 
   public :: test1_conv_advection, test1_conv_print_results
-  ! the exact solution of test 3a at any point and time, for Lagrangian particles
-  public :: test1_conv_period, test1_conv_exact_path, test1_conv_exact_tracers
+  ! the exact solution of tests 3a to 3f at any point and time, for Lagrangian particles
+  public :: test1_conv_period, test1_conv_exact_path, test1_conv_exact_tracers, test1_conv_wind, &
+       test1_conv_ps
 
 contains
 
@@ -238,7 +239,7 @@ contains
   subroutine test1_conv_advection_orography( &
        test_minor,time,lon,lat,p,z,zcoords,cfv,hybrid_eta,hya,hyb,u,v,w,t,phis,ps,rho,q1,q2,q3,q4)
 
-    character(len=1), intent(in) :: test_minor ! a, b, c, d, or e
+    character(len=1), intent(in) :: test_minor ! a, b, c, d, e, f or g
     real(rt), intent(in)  :: time         ! simulation time (s)
     real(rt), intent(in)  :: lon          ! Longitude (radians)
     real(rt), intent(in)  :: lat          ! Latitude (radians)
@@ -329,7 +330,8 @@ contains
     else
        zs = zero
     endif
-    if (test_minor == 'a') zs = zero
+    ! 3g and 3h: the flows of 3b and of 3e over a flat surface
+    if (test_minor == 'a' .or. test_minor == 'g' .or. test_minor == 'h') zs = zero
     zs = -zs ! holes instead of mountains
     phis = g*zs
     ps = p0 * exp(-zs/H)
@@ -362,7 +364,7 @@ contains
        v = -u0*(sin(lon)*sin(alpha))
        u = u*ztaper
        v = v*ztaper
-    case('b')
+    case('b', 'g')
        ! 2D nondiv flow in each layer.
        call get_nondiv2d_uv(time, lon + lon_offset, lat, u, v)
        u = u*ztaper
@@ -373,7 +375,7 @@ contains
        ptop = p0*exp(-ztop/H)
        call get_nondiv3d_uv(bs_a, ptop_t, ptop, ztop_t, ztop, ztaper, &
             &               time, lon + lon_offset, lat, p, z, u, v, w)
-    case('e')
+    case('e', 'h')
        ! Similar to Hadley-like flow but with more smoothness in derivatives.
        u = u0_h*cos(lat)*cos(pi*time/tau_h)*ztaper
        fl = cos(lat)**2
@@ -410,7 +412,7 @@ contains
     if (z < zbot_q .or. z > ztop) z_q_shape = zero
 
     select case(test_minor)
-    case('e')
+    case('e', 'h')
        if (height < z2_h .and. height > z1_h) then
           q1 = 0.5d0 * (one + cos(2.d0*pi*(z-z0_h)/(z2_h-z1_h)))
        else
@@ -469,28 +471,81 @@ contains
     end select
   end subroutine test1_conv_advection
 
-  function test1_conv_period() result(t)
+  function test1_conv_period(test_case) result(t)
     ! the time after which the flow has returned all air to its starting point (s)
+    character(len=*), intent(in), optional :: test_case
     real(rt) :: t
 
     t = tau
+    if (present(test_case)) then
+       ! the Hadley-like flow of the tests 3e and 3h reverses after one day
+       if (test_case(1:18) == 'dcmip2012_test1_3e' .or. &
+            test_case(1:18) == 'dcmip2012_test1_3h') t = 86400.d0
+    end if
   end function test1_conv_period
 
-  subroutine exact_velocity_3a(time, r, p, rdot, pdot)
-    ! The analytic flow of test 3a (no topography) at a point: the velocity of the
-    ! position r on the unit sphere (1/s) and of the pressure p (Pa/s). The constants are
-    ! those of test1_conv_advection_orography.
+  subroutine exact_velocity(minor, time, r, p, rdot, pdot)
+    ! The analytic flow of test 3a to 3f at a point: the velocity of the position r on
+    ! the unit sphere (1/s) and of the pressure p (Pa/s). The flows are functions of
+    ! longitude, latitude and z = H log(p0/p); the surface (which lies at or below z = 0)
+    ! does not enter. The constants are those of test1_conv_advection_orography.
 
+    character(len=1), intent(in) :: minor
     real(rt), intent(in)  :: time, r(3), p
     real(rt), intent(out) :: rdot(3), pdot
 
-    real(rt), parameter :: ztop_t = 2000.d0, lon_offset = 0.5d0*pi, bs_a = 1.0d0
-
-    real(rt) :: rn(3), lon, lat, z, ztaper, ptop_t, ptop, u, v, w, cl, sl, cf, sf
+    real(rt) :: rn(3), lon, lat, u, v, w, cl, sl, cf, sf
 
     rn = r/sqrt(sum(r*r))
     lat = asin(max(-one, min(one, rn(3))))
     lon = atan2(rn(2), rn(1))
+    call exact_wind(minor, time, lon, lat, p, u, v, w)
+    ! u times the unit vector to the east plus v times the one to the north
+    cl = cos(lon); sl = sin(lon); cf = cos(lat); sf = sin(lat)
+    rdot(1) = (-sl*u - sf*cl*v)/a
+    rdot(2) = ( cl*u - sf*sl*v)/a
+    rdot(3) = cf*v/a
+    ! w = -omega/(rho g) with rho = p/(Rd T0)
+    pdot = -(g*p/(Rd*T0))*w
+  end subroutine exact_velocity
+
+  subroutine test1_conv_wind(test_case, time, lon, lat, p, u, v)
+    ! the horizontal wind (m/s) of the analytic flow at the pressure p (Pa)
+    character(len=*), intent(in) :: test_case
+    real(rt), intent(in)  :: time, lon, lat, p
+    real(rt), intent(out) :: u, v
+
+    real(rt) :: w
+
+    call exact_wind(test_case(18:18), time, lon, lat, p, u, v, w)
+  end subroutine test1_conv_wind
+
+  function test1_conv_ps(test_case, time, lon, lat) result(ps)
+    ! the surface pressure (Pa) of the analytic flow
+    character(len=*), intent(in) :: test_case
+    real(rt), intent(in) :: time, lon, lat
+    real(rt) :: ps
+
+    real(rt) :: p, z, u, v, w, t, phis, rho, q(5)
+    logical  :: use_w
+
+    call test1_conv_advection(test_case, time, lon, lat, zero, one, p, z, u, v, w, use_w, &
+         t, phis, ps, rho, q)
+  end function test1_conv_ps
+
+  subroutine exact_wind(minor, time, lon, lat, p, u, v, w)
+    ! The wind (m/s) of the analytic flow at longitude, latitude and pressure; see
+    ! exact_velocity.
+
+    character(len=1), intent(in) :: minor
+    real(rt), intent(in)  :: time, lon, lat, p
+    real(rt), intent(out) :: u, v, w
+
+    real(rt), parameter :: ztop_t = 2000.d0, lon_offset = 0.5d0*pi, bs_a = 1.0d0, &
+         u0 = 2.d0*pi*a/tau, tau_h = 86400.d0, u0_h = 250.d0, w0_h = 0.05d0
+
+    real(rt) :: z, ztaper, ptop_t, ptop, cf, sf, c0, gz, fz, fz_z
+
     z = H*log(p0/p)
     if (z <= 0) then
        ztaper = 0
@@ -499,45 +554,69 @@ contains
     else
        ztaper = (1 + cos(pi*(1 + z/ztop_t)))/2
     end if
-    ptop_t = p0*exp(-ztop_t/H)
-    ptop = p0*exp(-ztop/H)
-    call get_nondiv3d_uv(bs_a, ptop_t, ptop, ztop_t, ztop, ztaper, &
-         &               time, lon + lon_offset, lat, p, z, u, v, w)
-    cl = cos(lon); sl = sin(lon); cf = cos(lat); sf = sin(lat)
-    ! u times the unit vector to the east plus v times the one to the north
-    rdot(1) = (-sl*u - sf*cl*v)/a
-    rdot(2) = ( cl*u - sf*sl*v)/a
-    rdot(3) = cf*v/a
-    ! w = -omega/(rho g) with rho = p/(Rd T0)
-    pdot = -(g*p/(Rd*T0))*w
-  end subroutine exact_velocity_3a
+    cf = cos(lat); sf = sin(lat)
+    w = zero
+    select case (minor)
+    case ('b', 'g')
+       call get_nondiv2d_uv(time, lon + lon_offset, lat, u, v)
+       u = u*ztaper
+       v = v*ztaper
+    case ('a', 'c', 'd', 'f')
+       ptop_t = p0*exp(-ztop_t/H)
+       ptop = p0*exp(-ztop/H)
+       call get_nondiv3d_uv(bs_a, ptop_t, ptop, ztop_t, ztop, ztaper, &
+            &               time, lon + lon_offset, lat, p, z, u, v, w)
+    case ('e', 'h')
+       u = u0_h*cf*cos(pi*time/tau_h)*ztaper
+       if (z <= 0) then
+          fz = 0
+          fz_z = 0
+       else
+          gz = pi*z/ztop
+          fz = -sin(gz)**3
+          fz_z = -3*sin(gz)**2*cos(gz)*pi/ztop
+       end if
+       ! rho0/rho = p0/p
+       c0 = w0_h*(p0/p)*cos(pi*time/tau_h)
+       v = -a*c0*cf**3*fz_z
+       ! the vertical velocity that closes the continuity equation with this v
+       w = -4*c0*cf**2*sf*fz
+    case default
+       call abortmp('exact_velocity: invalid case')
+    end select
+    ! the wind near the surface that moves with the topography
+    if (minor == 'e' .or. minor == 'h') u = u - cos(pi*time/tau_h)*(u0_h/two)*(1 - ztaper)*cf
+    if (minor == 'f') u = u - cos(pi*time/tau)*(u0/two)*(1 - ztaper)*cf
+  end subroutine exact_wind
 
   subroutine test1_conv_exact_path(test_case, t0, t1, r, p)
-    ! Move a point with the analytic flow of test 3a from time t0 to time t1 (forward or
-    ! backward): r is its position on the unit sphere and p its pressure (Pa). Classical
-    ! fourth-order Runge-Kutta steps of at most 600 s; the error over the 12 days of the
-    ! test is below a metre.
+    ! Move a point with the analytic flow of test 3a to 3f from time t0 to time t1
+    ! (forward or backward): r is its position on the unit sphere and p its pressure
+    ! (Pa). Classical fourth-order Runge-Kutta steps of at most 600 s (100 s for the
+    ! fast flow of test 3e); the error over the 12 days of test 3a is below a metre.
 
     character(len=*), intent(in) :: test_case
     real(rt), intent(in)    :: t0, t1
     real(rt), intent(inout) :: r(3), p
 
-    real(rt), parameter :: hmax = 600.d0
-
-    real(rt) :: h, t, k1(3), k2(3), k3(3), k4(3), l1, l2, l3, l4
+    real(rt) :: hmax, h, t, k1(3), k2(3), k3(3), k4(3), l1, l2, l3, l4
+    character(len=1) :: m
     integer :: n, i
 
-    if (test_case(1:18) /= 'dcmip2012_test1_3a') &
-         call abortmp('test1_conv_exact_path: only for dcmip2012_test1_3a_conv')
+    if (test_case(1:17) /= 'dcmip2012_test1_3') &
+         call abortmp('test1_conv_exact_path: only for dcmip2012_test1_3[a-f]_conv')
+    m = test_case(18:18)
     if (t1 == t0) return
+    hmax = 600.d0
+    if (m == 'e' .or. m == 'h') hmax = 100.d0
     n = max(1, ceiling(abs(t1 - t0)/hmax))
     h = (t1 - t0)/n
     do i = 1, n
        t = t0 + (i - 1)*h
-       call exact_velocity_3a(t,       r,          p,          k1, l1)
-       call exact_velocity_3a(t + h/2, r + h/2*k1, p + h/2*l1, k2, l2)
-       call exact_velocity_3a(t + h/2, r + h/2*k2, p + h/2*l2, k3, l3)
-       call exact_velocity_3a(t + h,   r + h*k3,   p + h*l3,   k4, l4)
+       call exact_velocity(m, t,       r,          p,          k1, l1)
+       call exact_velocity(m, t + h/2, r + h/2*k1, p + h/2*l1, k2, l2)
+       call exact_velocity(m, t + h/2, r + h/2*k2, p + h/2*l2, k3, l3)
+       call exact_velocity(m, t + h,   r + h*k3,   p + h*l3,   k4, l4)
        r = r + h/6*(k1 + 2*k2 + 2*k3 + k4)
        r = r/sqrt(sum(r*r))
        p = p + h/6*(l1 + 2*l2 + 2*l3 + l4)
@@ -545,7 +624,7 @@ contains
   end subroutine test1_conv_exact_path
 
   subroutine test1_conv_exact_tracers(test_case, time, r, p, q)
-    ! The four tracers of the exact solution of test 3a at a point (r on the unit sphere,
+    ! The four tracers of the exact solution of test 3a to 3f at a point (r on the unit sphere,
     ! pressure p in Pa) and time: the initial values at the point that the air came from.
 
     character(len=*), intent(in) :: test_case
@@ -586,17 +665,17 @@ contains
     integer, intent(in) :: subnum
 
     real(rt) :: q(np,np,5), lon, lat, z, p, phis, u, v, w, T, phis_ps, ps, rho, time, &
-         hya, hyb, a, b, reldif, linf_num(qsize), linf_den(qsize), now, r(3), q4(4)
+         hya, hyb, a, b, reldif, linf_num(qsize), linf_den(qsize), now, r(3), q4(4), per
     integer :: ie, k, iq, i, j
     logical :: use_w, midway
 
     ! Set time to 0 to get the initial conditions.
     time = 0._rt
-    ! When a run of test 3a ends at a time at which the flow has not returned, compare
-    ! with the exact solution at that time instead (test1_conv_exact_tracers).
+    ! When a run ends at a time at which the flow has not returned, compare with the
+    ! exact solution at that time instead (test1_conv_exact_tracers).
     now = tl%nstep*tstep
-    midway = subnum == 1 .and. test_case(1:18) == 'dcmip2012_test1_3a' .and. &
-         abs(now/tau - nint(now/tau)) > 1.d-9
+    per = test1_conv_period(test_case)
+    midway = subnum == 1 .and. abs(now/per - nint(now/per)) > 1.d-9
 
     linf_num = 0
     linf_den = 0
@@ -622,8 +701,11 @@ contains
                 case (1)
                    if (midway) then
                       r = (/ cos(lat)*cos(lon), cos(lat)*sin(lon), sin(lat) /)
-                      ! test 3a has no topography: the surface pressure is p0
-                      call test1_conv_exact_tracers(test_case, now, r, (hya + hyb)*p0, q4)
+                      ! the pressure of the level here and now, with the surface
+                      ! pressure of the test at this time
+                      call test1_conv_advection( &
+                           test_case,now,lon,lat,hya,hyb,p,z,u,v,w,use_w,T,phis,ps,rho,q(i,j,:))
+                      call test1_conv_exact_tracers(test_case, now, r, p, q4)
                       q(i,j,1:4) = q4
                    else
                       call test1_conv_advection( &

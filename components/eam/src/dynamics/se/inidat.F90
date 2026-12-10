@@ -50,6 +50,8 @@ contains
     use chemistry,               only: chem_implements_cnst, chem_init_cnst
     use tracers,                 only: tracers_implements_cnst, tracers_init_cnst, &
                                        tracers_passive
+    use control_mod,             only: pmc_tag
+    use pmc_particle_mod,        only: pmc_tag_value, pmc_tag_index
     use aoa_tracers,             only: aoa_tracers_implements_cnst, aoa_tracers_init_cnst
     use clubb_intr,              only: clubb_implements_cnst, clubb_init_cnst
     use stratiform,              only: stratiform_implements_cnst, stratiform_init_cnst
@@ -83,6 +85,8 @@ contains
     character(len=max_fieldname_len) :: fieldname
     logical :: found
     integer :: kptr, m_cnst
+    integer :: itag
+    real(r8) :: vtag(3)
     integer :: lsize
     real(r8) :: p_ref(nlev)
 
@@ -461,6 +465,28 @@ contains
           do j = 1, np
              do i = 1, np
                 elem(ie)%state%ps_v(i,j,tl) = tmp(indx,1,ie)
+                ! PartMC coupling, test with tagged particles: the tracers start from the
+                ! functions that give the particles their values, per unit dry air
+                if (tracers_passive .and. pmc_tag == 1) then
+                   do m_cnst = 2, pcnst
+                      itag = 0
+                      if (cnst_name(m_cnst) == 'TT_LW') itag = 1
+                      if (cnst_name(m_cnst) == 'TT_MD') itag = 2
+                      if (cnst_name(m_cnst) == 'TT_HI') itag = 3
+                      if (itag == 0) cycle
+                      pmc_tag_index(itag) = m_cnst
+                      do k = 1, nlev
+                         call pmc_tag_value(hyam(k)*ps0 + hybm(k)*tmp(indx,1,ie), &
+                              (/ cos(elem(ie)%spherep(i,j)%lat)*cos(elem(ie)%spherep(i,j)%lon), &
+                                 cos(elem(ie)%spherep(i,j)%lat)*sin(elem(ie)%spherep(i,j)%lon), &
+                                 sin(elem(ie)%spherep(i,j)%lat) /), vtag)
+                         elem(ie)%state%Q(i,j,k,m_cnst) = vtag(itag) &
+                              *(1.0_r8 - elem(ie)%state%Q(i,j,k,1))
+                         ! the copies of the nodes that are stored elsewhere are zero here
+                         if (tmp(indx,1,ie) <= 0.0_r8) elem(ie)%state%Q(i,j,k,m_cnst) = 0.0_r8
+                      end do
+                   end do
+                end if
                 if (single_column .and. .not. scm_multcols) elem(ie)%state%ps_v(i,j,tl) = tmp(indx_scm,1,ie_scm)
                 if (scm_multcols) elem(ie)%state%ps_v(i,j,tl) = tmp(1,1,1)
                 indx = indx + 1

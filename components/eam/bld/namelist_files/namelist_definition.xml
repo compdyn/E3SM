@@ -6771,6 +6771,29 @@ for particles that started with at most this much air above them (Pa).
 Default: 1e99
 </entry>
 
+<entry id="pmc_mix_tau" type="real" category="se"
+       group="ctl_nl" valid_values="" >
+Test particles of the PartMC coupling: time scale (s) of a test of the turbulent mixing
+between the layers with a prescribed diffusivity, for the standalone dynamical core.
+0: no such mixing.
+Default: 0
+</entry>
+
+<entry id="pmc_mix" type="integer" category="se"
+       group="ctl_nl" valid_values="0,1" >
+Test particles of the PartMC coupling. 1: the particles are mixed between the layers by
+the turbulent exchange that the physics applies to the aerosol. 0: they are not.
+Default: 0
+</entry>
+
+<entry id="pmc_tag" type="integer" category="se"
+       group="ctl_nl" valid_values="0,1" >
+Test particles of the PartMC coupling, with tracers_passive. 1: the test tracers TT_LW, TT_MD
+and TT_HI start from prescribed functions and are compared with the particles. 0: no such
+test.
+Default: 0
+</entry>
+
 <entry id="pmc_order" type="integer" category="se"
        group="ctl_nl" valid_values="1,2,3" >
 Flux-matched particle velocity of the PartMC coupling. 1: the normal mass flux is uniform

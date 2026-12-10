@@ -69,13 +69,14 @@ module pmc_particle_mod
   use bndry_mod,          only: bndry_exchangev
   use control_mod,        only: pmc_nc, pmc_npart, pmc_stat_freq, pmc_transport, pmc_ref, &
        pmc_out_freq, pmc_ret_cmax, pmc_order, pmc_vorder, pmc_flux_check, use_moisture, &
-       test_case, prescribed_wind
+       test_case, prescribed_wind, pmc_mix_tau, pmc_mix, pmc_tag
   use derivative_mod,     only: subcell_integration
   use dimensions_mod,     only: np, nlev, nelemd, nelem, ne, qsize
   use edge_mod,           only: edge_g, edgevpack_nlyr
   use element_mod,        only: element_t
   use hybrid_mod,         only: hybrid_t
   use kinds,              only: iulog, real_kind
+  use perf_mod,           only: t_startf, t_stopf
   use parallel_mod,       only: abortmp, MPIreal_t, MPIinteger_t, MPI_SUM, MPI_MAX, &
        MPI_STATUS_SIZE
   use physical_constants, only: scale_factor_inv, rearth, dd_pi
@@ -91,7 +92,8 @@ module pmc_particle_mod
   private
   save
 
-  public :: pmc_step, pmc_remap, pmc_vapor_layers
+  public :: pmc_step, pmc_remap, pmc_vapor_layers, pmc_mix_physics, pmc_mix_tracers
+  public :: pmc_tag_value
 
   ! particles of this task
   integer :: npart = 0
@@ -102,6 +104,18 @@ module pmc_particle_mod
   ! where the particle started: position on the unit sphere, and the air mass above it
   ! per unit area in its cell column (Pa)
   real (kind=real_kind), allocatable :: p_r0(:,:), p_c0(:)
+  ! pressure below that of the model top at the GLL nodes and layer interfaces
+  real (kind=real_kind), allocatable :: pnode(:,:,:,:)
+  ! turbulent mixing: the air mass per unit area (Pa) that layers k and k+1 of a cell
+  ! exchange in a step, and the number of jumps of the particles of this task
+  real (kind=real_kind), allocatable, public :: exch(:,:,:,:)
+  real (kind=real_kind) :: nmixjump = 0
+  ! communicator and master flag, kept from pmc_step for pmc_mix_physics
+  integer :: mix_comm = 0
+  ! test with tagged particles: the indices of the three tracers of the model
+  integer, parameter :: ntag = 3
+  integer, public :: pmc_tag_index(ntag) = 0
+  logical :: mix_master = .false.
 
   ! across each element edge (1 south, 2 east, 3 north, 4 west): the task that owns the
   ! neighbour, its element index there, which of its edges is shared, and whether the
@@ -183,6 +197,8 @@ contains
     if (pmc_stat_freq > 0) due = (mod(nstep, pmc_stat_freq) == 0)
     if (.not. started) then
        ptop = ptop_in
+       mix_comm = hybrid%par%comm
+       mix_master = hybrid%masterthread
        ! the control with interpolated winds is defined with the uniform air mass of the
        ! first-order velocity
        if (pmc_transport == 2) pmc_order = 1
@@ -220,12 +236,14 @@ contains
           call create_particles(hybrid)
           call statistics(hybrid, refmass)
        end if
+       call node_pressure(elem, n0)
        call set_start()
        started = .true.
     else if (due .and. pmc_transport /= 3) then
        ! the counts against the reference mass at the start of this step
        call reference_mass(elem, n0)
        call statistics(hybrid, refmass)
+       if (pmc_tag == 1) call tag_statistics(elem, hybrid, n0)
     end if
     if (pmc_out_freq > 0 .and. pmc_transport /= 3) then
        if (mod(nstep, pmc_out_freq) == 0) then
@@ -269,7 +287,9 @@ contains
        call layer_shear(elem, n0, nt)
        if (due .and. pmc_flux_check > 0) call edge_check(elem, hybrid, n0, nt)
     end if
+    call t_startf('pmc_move_all')
     call move_all(hybrid)
+    call t_stopf('pmc_move_all')
 
     do ie = 1, nelemd
        do k = 1, nlev
@@ -279,12 +299,23 @@ contains
        if (pmc_order == 3) grad_end(:,:,:,:,ie) = smf_grad1(:,:,:,:,ie)
     end do
     nstep = nstep + 1
+    if (pmc_mix_tau > 0 .and. pmc_transport /= 3) then
+       call t_startf('pmc_mix')
+       call mix_test_exchange(dt)
+       ! the air mass that the particle numbers refer to: it is the stationary state
+       call reference_mass(elem, nt)
+       call pmc_mix_jumps(refmass)
+       call t_stopf('pmc_mix')
+    end if
     if (pmc_stat_freq > 0) then
        if (mod(nstep, pmc_stat_freq) == 0) then
           if (pmc_transport == 3) call pair_statistics(hybrid)
+          call node_pressure(elem, nt)
           call return_statistics(hybrid)
+          if (pmc_mix_tau > 0 .and. pmc_transport /= 3) &
+               call mix_statistics(hybrid, nstep*dt)
 #if !defined(CAM) && !defined(SCREAM)
-          if (prescribed_wind == 1 .and. test_case(1:18) == 'dcmip2012_test1_3a') &
+          if (prescribed_wind == 1 .and. test_case(1:17) == 'dcmip2012_test1_3') &
                call exact_statistics(hybrid, nstep*dt)
 #endif
        end if
@@ -373,6 +404,7 @@ contains
     integer :: ie, k
 
     if (.not. started) return
+    call t_startf('pmc_remap')
     allocate(mnew(pmc_nc,pmc_nc,nlev,nelemd), gnew(pmc_nc,pmc_nc,2,nlev,nelemd))
     gnew = 0
     do ie = 1, nelemd
@@ -387,6 +419,7 @@ contains
     mass_end = mnew
     grad_end = gnew
     deallocate(mnew, gnew)
+    call t_stopf('pmc_remap')
   end subroutine pmc_remap
 
 
@@ -492,18 +525,399 @@ contains
 
 
   subroutine set_start()
-    ! record where every particle starts (the cell masses are those of smf_mass0)
+    ! record where every particle starts (after node_pressure for the starting time)
 
-    real (kind=real_kind) :: above
     integer :: p
 
     do p = 1, npart
        call position(p, p_r0(:,p))
-       above = sum(smf_mass0(p_i(p),p_j(p),1:p_k(p)-1,p_ie(p)))
-       p_c0(p) = (above + p_s(p)*smf_mass0(p_i(p),p_j(p),p_k(p),p_ie(p))) &
-            /area(p_i(p),p_j(p),p_ie(p))
+       p_c0(p) = depth(p)
     end do
   end subroutine set_start
+
+
+  subroutine pmc_mix_physics(elem, n0, ex)
+    ! EAM, after the physics: ex(c,k,ie) is the air mass per unit area (Pa) that the
+    ! turbulent mixing of the physics exchanged between layers k and k+1 of the physics
+    ! column c = i + (j - 1) pmc_nc of element ie, which is cell (i,j) of the particles.
+    ! The particles jump between the layers accordingly (pmc_mix), with the air mass
+    ! that their numbers refer to. The layers are those of time level n0.
+
+    type (element_t),      intent(in) :: elem(:)
+    integer,               intent(in) :: n0
+    real (kind=real_kind), intent(in) :: ex(:,:,:)
+
+    real (kind=real_kind) :: loc(2), glob(2)
+    integer :: ie, i, j, k, ierr
+
+    if (pmc_mix == 0 .or. .not. started .or. pmc_transport == 3) return
+    call t_startf('pmc_mix')
+    if (.not. allocated(exch)) allocate(exch(pmc_nc,pmc_nc,nlev,nelemd))
+    do ie = 1, nelemd
+       do k = 1, nlev
+          do j = 1, pmc_nc
+             do i = 1, pmc_nc
+                exch(i,j,k,ie) = ex(i + (j - 1)*pmc_nc, k, ie)
+             end do
+          end do
+       end do
+    end do
+    call reference_mass(elem, n0)
+    call pmc_mix_jumps(refmass)
+    call t_stopf('pmc_mix')
+    if (pmc_stat_freq > 0) then
+       if (mod(nstep, pmc_stat_freq) == 0) then
+          loc(1) = npart
+          loc(2) = nmixjump
+          call MPI_Allreduce(loc, glob, 2, MPIreal_t, MPI_SUM, mix_comm, ierr)
+          if (mix_master) write(iulog,'(a,i8,f10.4)') 'pmc mixing: step, jumps between '// &
+               'the layers per particle in this physics step:', nstep, &
+               glob(2)/max(glob(1), 1.0_real_kind)
+       end if
+    end if
+  end subroutine pmc_mix_physics
+
+
+  subroutine pmc_tag_value(p, r, v)
+    ! Test with tagged particles: values of the three tracers, per unit dry air, at the
+    ! pressure p (Pa) and the point r of the unit sphere at the start of the run.
+    ! 1: air near the surface, falling from 1 at 1000 hPa to 0 at 700 hPa
+    ! 2: the same times a smooth function of the horizontal position between 0 and 1
+    ! 3: linear in pressure
+
+    real (kind=real_kind), intent(in)  :: p, r(3)
+    real (kind=real_kind), intent(out) :: v(ntag)
+
+    real (kind=real_kind), parameter :: p1 = 7.0e4_real_kind, p2 = 1.0e5_real_kind
+    real (kind=real_kind), parameter :: pi = 3.141592653589793238_real_kind
+    real (kind=real_kind) :: a
+
+    a = min(max((p - p1)/(p2 - p1), 0.0_real_kind), 1.0_real_kind)
+    v(1) = (1 - cos(pi*a))/2
+    v(2) = v(1)*(1 + r(1))/2
+    v(3) = p/p2
+  end subroutine pmc_tag_value
+
+
+  subroutine pmc_mix_tracers(elem, n0, ex, q)
+    ! EAM, test with tagged particles: mix the test tracers q (per unit moist air, on the
+    ! physics columns) between the layers with the exchange ex of pmc_mix_physics, in
+    ! explicit sub-steps as the physics mixes the aerosol. The mixing ratio per unit dry
+    ! air is mixed, with the dry air masses that the particles see.
+
+    type (element_t),      intent(in)    :: elem(:)
+    integer,               intent(in)    :: n0
+    real (kind=real_kind), intent(in)    :: ex(:,:,:)
+    real (kind=real_kind), intent(inout) :: q(:,:,:,:)
+
+    real (kind=real_kind) :: tot(pmc_nc,pmc_nc,nlev), m(nlev), dp(nlev), r(nlev), f(0:nlev), &
+         rate
+    integer :: ie, i, j, k, c, it, n, nsub
+
+    if (pmc_tag == 0 .or. pmc_mix == 0 .or. .not. started) return
+    if (any(pmc_tag_index == 0)) return
+    call reference_mass(elem, n0)
+    do ie = 1, nelemd
+       do k = 1, nlev
+          tot(:,:,k) = subcell_integration(elem(ie)%state%dp3d(:,:,k,n0), np, pmc_nc, &
+               elem(ie)%metdet)
+       end do
+       do j = 1, pmc_nc
+          do i = 1, pmc_nc
+             c = i + (j - 1)*pmc_nc
+             m = refmass(i,j,:,ie)/area(i,j,ie)
+             dp = tot(i,j,:)/area(i,j,ie)
+             rate = 0
+             do k = 1, nlev
+                f(0) = ex(c,k,ie)
+                if (k == nlev) f(0) = 0
+                if (k > 1) f(0) = f(0) + ex(c,k-1,ie)
+                rate = max(rate, f(0)/m(k))
+             end do
+             nsub = int(rate/0.9_real_kind) + 1
+             do it = 1, ntag
+                r = q(c,:,pmc_tag_index(it),ie)*dp/m
+                f = 0
+                do n = 1, nsub
+                   do k = 1, nlev - 1
+                      f(k) = ex(c,k,ie)/nsub*(r(k+1) - r(k))
+                   end do
+                   r = r + (f(1:nlev) - f(0:nlev-1))/m
+                end do
+                q(c,:,pmc_tag_index(it),ie) = r*m/dp
+             end do
+          end do
+       end do
+    end do
+  end subroutine pmc_mix_tracers
+
+
+  subroutine tag_statistics(elem, hybrid, n0)
+    ! Test with tagged particles: the values of the particles (pmc_tag_value at their
+    ! starting points) against the test tracers of the model, per unit dry air.
+    ! By layer: the mean of the particles, its standard error, and the mean of the tracer.
+    ! By cell: with vbar and s2 the mean and the variance of the values of the n particles
+    ! of a cell and layer and r the mixing ratio of the tracer there, the sums over the cells
+    ! with n >= 2, weighted with the dry air mass, of (vbar - r)^2, of s2/n, which is the
+    ! expectation of the part of it that is sampling noise, and of r^2.
+
+    type (element_t), intent(in) :: elem(:)
+    type (hybrid_t),  intent(in) :: hybrid
+    integer,          intent(in) :: n0
+
+    real (kind=real_kind), allocatable :: s0(:,:,:,:), s1(:,:,:,:,:), s2(:,:,:,:,:)
+    real (kind=real_kind) :: v(ntag), r(pmc_nc,pmc_nc), m(pmc_nc,pmc_nc), vb, var, w
+    real (kind=real_kind) :: loc(nlev,2+3*ntag), glob(nlev,2+3*ntag), cl(4,ntag), cg(4,ntag)
+    integer :: p, ie, i, j, k, it, ierr
+
+    if (any(pmc_tag_index == 0)) return
+    allocate(s0(pmc_nc,pmc_nc,nlev,nelemd), s1(pmc_nc,pmc_nc,nlev,nelemd,ntag), &
+         s2(pmc_nc,pmc_nc,nlev,nelemd,ntag))
+    s0 = 0
+    s1 = 0
+    s2 = 0
+    do p = 1, npart
+       call pmc_tag_value(ptop + p_c0(p), p_r0(:,p), v)
+       i = p_i(p)
+       j = p_j(p)
+       k = p_k(p)
+       ie = p_ie(p)
+       s0(i,j,k,ie) = s0(i,j,k,ie) + 1
+       s1(i,j,k,ie,:) = s1(i,j,k,ie,:) + v
+       s2(i,j,k,ie,:) = s2(i,j,k,ie,:) + v*v
+    end do
+    loc = 0
+    cl = 0
+    do ie = 1, nelemd
+       do k = 1, nlev
+          m = refmass(:,:,k,ie)
+          loc(k,1) = loc(k,1) + sum(s0(:,:,k,ie))
+          loc(k,2) = loc(k,2) + sum(m)
+          do it = 1, ntag
+             r = subcell_integration(elem(ie)%state%dp3d(:,:,k,n0) &
+                  *elem(ie)%state%Q(:,:,k,pmc_tag_index(it)), np, pmc_nc, elem(ie)%metdet)
+             loc(k,3*it) = loc(k,3*it) + sum(s1(:,:,k,ie,it))
+             loc(k,3*it+1) = loc(k,3*it+1) + sum(s2(:,:,k,ie,it))
+             loc(k,3*it+2) = loc(k,3*it+2) + sum(r)
+             r = r/m
+             do j = 1, pmc_nc
+                do i = 1, pmc_nc
+                   w = s0(i,j,k,ie)
+                   if (w < 1.5_real_kind) cycle
+                   vb = s1(i,j,k,ie,it)/w
+                   var = max(s2(i,j,k,ie,it)/w - vb*vb, 0.0_real_kind)*w/(w - 1)
+                   cl(1,it) = cl(1,it) + m(i,j)*(vb - r(i,j))**2
+                   cl(2,it) = cl(2,it) + m(i,j)*var/w
+                   cl(3,it) = cl(3,it) + m(i,j)*r(i,j)**2
+                   cl(4,it) = cl(4,it) + m(i,j)*vb**2
+                end do
+             end do
+          end do
+       end do
+    end do
+    deallocate(s0, s1, s2)
+    call MPI_Allreduce(loc, glob, size(loc), MPIreal_t, MPI_SUM, hybrid%par%comm, ierr)
+    call MPI_Allreduce(cl, cg, size(cl), MPIreal_t, MPI_SUM, hybrid%par%comm, ierr)
+    if (hybrid%masterthread) then
+       do it = 1, ntag
+          write(iulog,'(a,i2,i8,4es12.4)') 'pmc tag cells: tracer, step, l2 norm of the'// &
+               ' tracer, of particles minus tracer by cell, of the sampling noise, of the'// &
+               ' particles:', it, nstep, sqrt(cg(3,it)), sqrt(cg(1,it)), sqrt(cg(2,it)), &
+               sqrt(cg(4,it))
+          write(iulog,'(a,i2,i8,500es12.5)') 'pmc tag particles:', it, nstep, &
+               glob(:,3*it)/max(glob(:,1), 1.0_real_kind)
+          write(iulog,'(a,i2,i8,500es12.5)') 'pmc tag error:    ', it, nstep, &
+               sqrt(max(glob(:,3*it+1)/max(glob(:,1), 1.0_real_kind) &
+               - (glob(:,3*it)/max(glob(:,1), 1.0_real_kind))**2, 0.0_real_kind) &
+               /max(glob(:,1), 1.0_real_kind))
+          write(iulog,'(a,i2,i8,500es12.5)') 'pmc tag tracer:   ', it, nstep, &
+               glob(:,3*it+2)/glob(:,2)
+       end do
+       write(iulog,'(a,i8,500es12.5)') 'pmc tag mass:     ', nstep, glob(:,2)/sum(glob(:,2))
+    end if
+  end subroutine tag_statistics
+
+
+  subroutine pmc_mix_jumps(mass)
+    ! Turbulent mixing between the layers of a column of cells. The host model mixes two
+    ! neighboring layers by exchanging air between them. exch(i,j,k,ie) is the air mass
+    ! that layers k and k+1 of cell (i,j) exchange per unit area in this step, as a
+    ! pressure (Pa), and mass(i,j,k,ie) the air mass of the cell and layer (as mass_end).
+    ! A particle in layer k jumps to layer k+1 at the rate exch(k)/m_k per step and to
+    ! layer k-1 at the rate exch(k-1)/m_k, m_k being the mass of its layer per unit
+    ! area, and it takes a uniformly distributed place in its new layer. The exchange
+    ! moves as much air up as down, so a uniform mixing ratio stays uniform in
+    ! expectation, and the expected particle number per unit air mass follows the
+    ! equation of the host model for the mixing ratio, exactly in time for constant
+    ! exchange rates. (pmc_mix is the name of the option.)
+
+    real (kind=real_kind), intent(in) :: mass(:,:,:,:)
+
+    real (kind=real_kind) :: left, up, down, r, u, mk
+    integer :: p, ie, i, j, k
+    logical :: moved
+
+    nmixjump = 0
+    do p = 1, npart
+       ie = p_ie(p)
+       i = p_i(p)
+       j = p_j(p)
+       k = p_k(p)
+       left = 1
+       moved = .false.
+       do
+          mk = mass(i,j,k,ie)/area(i,j,ie)
+          up = 0
+          down = 0
+          if (k > 1) up = exch(i,j,k-1,ie)/mk
+          if (k < nlev) down = exch(i,j,k,ie)/mk
+          r = up + down
+          if (r <= 0) exit
+          ! the time to the next jump is exponentially distributed
+          call random_number(u)
+          left = left + log(1 - u)/r
+          if (left <= 0) exit
+          call random_number(u)
+          if (u*r < down) then
+             k = k + 1
+          else
+             k = k - 1
+          end if
+          moved = .true.
+          nmixjump = nmixjump + 1
+       end do
+       if (moved) then
+          p_k(p) = k
+          call random_number(u)
+          p_s(p) = u
+       end if
+    end do
+  end subroutine pmc_mix_jumps
+
+
+  subroutine mix_test_exchange(dt)
+    ! exch for the test with pmc_mix_tau: the diffusivity in pressure is
+    ! D = C^2 (1 - zeta^2)/(4 pmc_mix_tau), with C the pressure thickness of the column
+    ! and zeta = 2 c/C - 1 at the depth c (pressure below the model top). The air mass
+    ! exchanged through an interface in the time dt is D dt/(distance of the middles of
+    ! the two layers).
+
+    real (kind=real_kind), intent(in) :: dt
+
+    real (kind=real_kind) :: c(0:nlev), zeta
+    integer :: ie, i, j, k
+
+    if (.not. allocated(exch)) allocate(exch(pmc_nc,pmc_nc,nlev,nelemd))
+    do ie = 1, nelemd
+       do j = 1, pmc_nc
+          do i = 1, pmc_nc
+             c(0) = 0
+             do k = 1, nlev
+                c(k) = c(k-1) + mass_end(i,j,k,ie)/area(i,j,ie)
+             end do
+             do k = 1, nlev - 1
+                zeta = 2*c(k)/c(nlev) - 1
+                exch(i,j,k,ie) = c(nlev)**2*(1 - zeta**2)/(4*pmc_mix_tau)*dt &
+                     /((c(k+1) - c(k-1))/2)
+             end do
+             exch(i,j,nlev,ie) = 0
+          end do
+       end do
+    end do
+  end subroutine mix_test_exchange
+
+
+  subroutine mix_statistics(hybrid, time)
+    ! Test with pmc_mix_tau over a flat surface and without vertical motion (test 3g):
+    ! with zeta0 and zeta the normalized depth of a particle at the start and now, the
+    ! mean over the particles of P_l(zeta0) P_l(zeta) divided by that of P_l(zeta0)^2 is
+    ! exp(-l (l + 1) time/pmc_mix_tau) for the exact solution. Printed for l = 1 to 4,
+    ! with the exact values and the number of jumps per particle in the last step.
+
+    type (hybrid_t),       intent(in) :: hybrid
+    real (kind=real_kind), intent(in) :: time
+
+    integer, parameter :: nl = 4
+    real (kind=real_kind) :: loc(2*nl+2), glob(2*nl+2), z0, z1, p0(nl), p1(nl), ctot
+    integer :: p, l, ierr
+
+    ! the pressure thickness of the column of the test (1000 hPa at the surface)
+    ctot = 1.0e5_real_kind - ptop
+    loc = 0
+    do p = 1, npart
+       z0 = 2*p_c0(p)/ctot - 1
+       z1 = 2*depth(p)/ctot - 1
+       call legendre_p(z0, p0)
+       call legendre_p(z1, p1)
+       loc(1:nl) = loc(1:nl) + p0*p1
+       loc(nl+1:2*nl) = loc(nl+1:2*nl) + p0*p0
+    end do
+    loc(2*nl+1) = npart
+    loc(2*nl+2) = nmixjump
+    call MPI_Allreduce(loc, glob, 2*nl+2, MPIreal_t, MPI_SUM, hybrid%par%comm, ierr)
+    if (hybrid%masterthread) then
+       write(iulog,'(a,f9.4,4(f10.6,f10.6),f9.4)') 'pmc mix: days, for l = 1 to 4 the '// &
+            'correlation of P_l of the depth at the start and now and its exact value, '// &
+            'jumps per particle in the last step:', time/86400, &
+            (glob(l)/glob(nl+l), exp(-l*(l + 1)*time/pmc_mix_tau), l = 1, nl), &
+            glob(2*nl+2)/max(glob(2*nl+1), 1.0_real_kind)
+    end if
+
+  contains
+
+    subroutine legendre_p(x, pl)
+      real (kind=real_kind), intent(in)  :: x
+      real (kind=real_kind), intent(out) :: pl(nl)
+      pl(1) = x
+      pl(2) = (3*x*x - 1)/2
+      pl(3) = (5*x**3 - 3*x)/2
+      pl(4) = (35*x**4 - 30*x*x + 3)/8
+    end subroutine legendre_p
+  end subroutine mix_statistics
+
+
+  subroutine node_pressure(elem, tl)
+    ! the pressure below that of the model top at the GLL nodes, on the interfaces of the
+    ! layers at time level tl, for depth
+
+    type (element_t), intent(in) :: elem(:)
+    integer,          intent(in) :: tl
+
+    integer :: ie, k
+
+    if (.not. allocated(pnode)) allocate(pnode(np,np,0:nlev,nelemd))
+    do ie = 1, nelemd
+       pnode(:,:,0,ie) = 0
+       do k = 1, nlev
+          pnode(:,:,k,ie) = pnode(:,:,k-1,ie) + elem(ie)%state%dp3d(:,:,k,tl)
+       end do
+    end do
+  end subroutine node_pressure
+
+
+  function depth(p) result(c)
+    ! The air mass above particle p per unit area, as a pressure (Pa): the pressure at the
+    ! place of the particle less that at the model top. The layer interfaces above and
+    ! below the particle are interpolated from the GLL nodes to its horizontal position,
+    ! so that this holds over sloping layers too.
+
+    integer, intent(in) :: p
+    real (kind=real_kind) :: c
+
+    real (kind=real_kind) :: lx(np), ly(np)
+    integer :: a, b, k, ie
+
+    call lagrange(-1 + 2*((p_i(p) - 1) + p_x(p))/pmc_nc, lx)
+    call lagrange(-1 + 2*((p_j(p) - 1) + p_y(p))/pmc_nc, ly)
+    k = p_k(p)
+    ie = p_ie(p)
+    c = 0
+    do b = 1, np
+       do a = 1, np
+          c = c + lx(a)*ly(b)*((1 - p_s(p))*pnode(a,b,k-1,ie) + p_s(p)*pnode(a,b,k,ie))
+       end do
+    end do
+  end function depth
 
 
   subroutine topology_init(elem, hybrid)
@@ -899,7 +1313,9 @@ contains
           end if
        end do
        first = npart + 1
+       call t_startf('pmc_exchange')
        call exchange(hybrid, nsent)
+       call t_stopf('pmc_exchange')
        if (nsent == 0) exit
        if (round > 1000) call abortmp('pmc particles: particle exchange does not end')
     end do
@@ -2177,7 +2593,7 @@ contains
 
     integer, parameter :: nbin = 500     ! of log10(distance in km), from -5 to 5
     real (kind=real_kind) :: loc(6+nbin,2), glob(6+nbin,2), lmax(2,2), gmax(2,2)
-    real (kind=real_kind) :: r(3), d, dp, above, q(2), acc
+    real (kind=real_kind) :: r(3), d, dp, q(2), acc
     integer :: p, m, b, ierr, iq
     character(len=6) :: how(2) = (/ 'fluxes', 'wind  ' /)
 
@@ -2192,9 +2608,7 @@ contains
        end if
        call position(p, r)
        d = 2*asin(min(1.0_real_kind, sqrt(sum((r - p_r0(:,p))**2))/2))*rearth/1000
-       above = sum(mass_end(p_i(p),p_j(p),1:p_k(p)-1,p_ie(p)))
-       dp = ((above + p_s(p)*mass_end(p_i(p),p_j(p),p_k(p),p_ie(p))) &
-            /area(p_i(p),p_j(p),p_ie(p)) - p_c0(p))/100
+       dp = (depth(p) - p_c0(p))/100
        loc(1,m) = loc(1,m) + 1
        loc(2,m) = loc(2,m) + d
        loc(3,m) = loc(3,m) + d*d
@@ -2238,7 +2652,7 @@ contains
 
 #if !defined(CAM) && !defined(SCREAM)
   subroutine exact_statistics(hybrid, time)
-    ! In the prescribed flow of the transport test 3a the air that started at a point is
+    ! In the prescribed flows of the transport tests 3a to 3f the air that started at a point is
     ! at a known place at every time (test1_conv_exact_path). Printed here:
     !
     ! pmc exact: for a sample of the particles, the distance on the sphere (km) and in
@@ -2283,8 +2697,9 @@ contains
     logical :: returned, cells
     character(len=6) :: how(2) = (/ 'fluxes', 'wind  ' /)
 
-    period = test1_conv_period()
-    returned = abs(time - period) < 1.0e-6_real_kind*period
+    period = test1_conv_period(test_case)
+    returned = abs(time/period - nint(time/period)) < 1.0e-6_real_kind .and. &
+         nint(time/period) >= 1
     cells = returned .and. pmc_transport /= 3
     if (pmc_transport == 3) then
        total = real(nelem, real_kind)*nlev*npts
@@ -2319,8 +2734,7 @@ contains
        j = p_j(p)
        k = p_k(p)
        call position(p, r)
-       above = sum(mass_end(i,j,1:k-1,ie))
-       pnow = ptop + (above + p_s(p)*mass_end(i,j,k,ie))/area(i,j,ie)
+       pnow = ptop + depth(p)
        ! the values that the particle carries, and the exact ones where it is now
        call test1_conv_exact_tracers(test_case, 0.0_real_kind, p_r0(:,p), ptop + p_c0(p), qc)
        if (returned) then

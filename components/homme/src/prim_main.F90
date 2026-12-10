@@ -30,6 +30,8 @@ program prim_main
   use compose_test_mod, only: compose_test
 #endif
   use test_mod,         only: print_test_results
+  use control_mod,      only: test_case, prescribed_wind
+  use dcmip2012_test1_conv_mod, only: test1_conv_period
 
 #ifdef PIO_INTERP
   use interp_movie_mod, only : interp_movie_output, interp_movie_finish, interp_movie_init
@@ -257,6 +259,12 @@ program prim_main
         call t_startf('prim_run')
         call prim_run_subcycle(elem, hybrid,nets,nete, tstep, .false., tl, hvcoord,1)
         call t_stopf('prim_run')
+        ! PartMC coupling, convergence tests with a prescribed flow that returns: the
+        ! errors of the tracers of the model also at half of the period of the flow
+        if (prescribed_wind == 1 .and. test_case(1:17) == 'dcmip2012_test1_3') then
+           if (abs(tl%nstep*tstep - test1_conv_period(test_case)/2) < 0.25d0*tstep) &
+                call print_test_results(elem, tl, hvcoord, par)
+        end if
      end do
 #if (defined HORIZ_OPENMP)
      !$OMP END PARALLEL

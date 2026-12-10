@@ -16,6 +16,7 @@ use ppgrid,           only: pcols, pver, pverp
 use physconst,        only: pi, rhoh2o, mwh2o, r_universal, rh2o, &
                             gravit, latvap, cpair, rair
 use physconst,        only: epsilo
+use pmc_phys,         only: pmc_exch
 use activate_drop_mam, only: actdrop_mam_init, actdrop_mam_calc
 use constituents,     only: pcnst, cnst_get_ind
 use physics_types,    only: physics_state, physics_ptend, physics_ptend_init
@@ -900,6 +901,12 @@ subroutine dropmixnuc( &
          !           ekk(k)=ekd(k)*2.*pint(i,k)/(rair*(temp(i,k)+temp(i,k+1)))
          !           ekk(k)=ekd(k)*2.*pint(i,k+1)/(rair*(temp(i,k)+temp(i,k+1)))
          ekk(k) = ekd(k)*csbot(k)
+      end do
+
+      ! PartMC coupling: the air mass per unit area (Pa) that this mixing exchanges
+      ! between layers k and k+1 during this call
+      do k = top_lev, pver-1
+         pmc_exch(i,k,lchnk) = pmc_exch(i,k,lchnk) + gravit*dtmicro*ekk(k)*zs(k)
       end do
 
       do k = top_lev, pver

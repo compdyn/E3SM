@@ -18,7 +18,7 @@ module prim_advance_mod
   use control_mod,        only: dcmip16_mu, dcmip16_mu_s, hypervis_order, hypervis_subcycle,&
     integration, nu, nu_div, nu_p, nu_s, nu_top, prescribed_wind, qsplit, rsplit, test_case,&
     theta_hydrostatic_mode, tstep_type, theta_advect_form, hypervis_subcycle_tom, pgrad_correction,&
-    vtheta_thresh, dp3d_thresh, pmc_nc
+    vtheta_thresh, dp3d_thresh, pmc_nc, pmc_kin_wind
   use derivative_mod,     only: derivative_t, divergence_sphere, gradient_sphere, laplace_sphere_wk,&
     laplace_z, vorticity_sphere, vlaplace_sphere_wk 
   use derivative_mod,     only: subcell_div_fluxes, subcell_dss_fluxes
@@ -42,6 +42,7 @@ module prim_advance_mod
   use prim_state_mod,     only: prim_diag_scalars, prim_energy_halftimes
 #if !defined(CAM) && !defined(SCREAM)
   use test_mod,           only: set_prescribed_wind
+  use dcmip2012_test1_conv_mod, only: test1_conv_wind, test1_conv_ps
 #endif
   use viscosity_theta,    only: biharmonic_wk_theta
   use subcell_mass_flux_mod, only: smf_init1, smf_step_begin, smf_step_end, smf_add_div, &
@@ -110,6 +111,7 @@ contains
 
     integer :: ie,nm1,n0,np1,nstep
     integer :: maxiter
+    real (kind=real_kind), allocatable :: vsave(:,:,:,:,:,:)
 
 #ifdef ARKODE 
     type(parameter_list)    :: arkode_parameters
@@ -157,9 +159,22 @@ contains
        if (pmc_nc > 0) then
           ! kinematic test of the particle transport: the layer thickness follows the
           ! discrete continuity equation with the prescribed wind
-          call pmc_kinematic_dp3d(elem,deriv,hybrid,dt,n0,nm1,np1,nets,nete,eta_ave_w)
+          allocate(vsave(np,np,2,nlev,2,nets:nete))
+          do ie=nets,nete
+             vsave(:,:,:,:,1,ie) = elem(ie)%state%v(:,:,:,:,n0)
+             vsave(:,:,:,:,2,ie) = elem(ie)%state%v(:,:,:,:,np1)
+          enddo
+          call pmc_kinematic_dp3d(elem,deriv,hybrid,hvcoord,dt,tl%nstep*dt,n0,nm1,np1,nets,nete,eta_ave_w)
           call smf_step_end(elem,hybrid,np1,dt,nets,nete)
+          call t_startf('pmc_step')
           call pmc_step(elem,hybrid,n0,np1,dt,nets,nete,hvcoord%hyai(1)*hvcoord%ps0)
+          call t_stopf('pmc_step')
+          ! the tracers of the model take the wind at the reference levels
+          do ie=nets,nete
+             elem(ie)%state%v(:,:,:,:,n0)  = vsave(:,:,:,:,1,ie)
+             elem(ie)%state%v(:,:,:,:,np1) = vsave(:,:,:,:,2,ie)
+          enddo
+          deallocate(vsave)
        endif
        call t_stopf('prim_advance_exp')
        return
@@ -518,7 +533,9 @@ contains
     if (pmc_nc > 0) then
        call smf_step_end(elem,hybrid,np1,dt,nets,nete)
        ! and move the test particles with them (no-op unless pmc_npart > 0)
+       call t_startf('pmc_step')
        call pmc_step(elem,hybrid,n0,np1,dt,nets,nete,hvcoord%hyai(1)*hvcoord%ps0)
+       call t_stopf('pmc_step')
     endif
 
 
@@ -535,48 +552,65 @@ contains
   end subroutine prim_advance_exp
 
 
-  subroutine pmc_kinematic_dp3d(elem,deriv,hybrid,dt,n0,nm1,np1,nets,nete,eta_ave_w)
+#if !defined(CAM) && !defined(SCREAM)
+  subroutine pmc_kinematic_dp3d(elem,deriv,hybrid,hvcoord,dt,time,n0,nm1,np1,nets,nete,eta_ave_w)
   ! Prescribed-wind tests with the sub-element mass fluxes on (pmc_nc > 0): advance dp3d
   ! from time level n0 to np1 with the continuity equation of the dynamical core,
   !    d(dp3d)/dt = -div(v dp3d),
   ! using the five Runge-Kutta stages of tstep_type = 5 and the DSS after each, as
-  ! compute_andor_apply_rhs does, and accumulate the fluxes in the same way. The wind is
-  ! held at the mean of its prescribed values at the two ends of the step. This replaces
+  ! compute_andor_apply_rhs does, and accumulate the fluxes in the same way. This replaces
   ! the dp3d(np1) that set_prescribed_wind derives from the prescribed vertical velocity,
   ! so the layers float with the discrete horizontal divergence until the next remap.
+  ! In the tests dcmip2012_test1_3[a-h]_conv every stage takes the analytic wind at its own
+  ! time and at the pressure in the middle of the floating layer (layer_wind), as the layers
+  ! of the dynamical core take their wind with them; state%v(n0) and state%v(np1) return this wind
+  ! at the two ends of the step, for the particles. In the other tests the wind is held at
+  ! the mean of its prescribed values at the two ends of the step, at the reference levels.
   ! There is no hyperviscosity. Time level nm1 of dp3d is used as work space.
   type (element_t),      intent(inout), target :: elem(:)
   type (derivative_t),   intent(in)            :: deriv
   type (hybrid_t),       intent(in)            :: hybrid
-  real (kind=real_kind), intent(in)            :: dt, eta_ave_w
+  type (hvcoord_t),      intent(in)            :: hvcoord
+  real (kind=real_kind), intent(in)            :: dt, time, eta_ave_w
   integer,               intent(in)            :: n0, nm1, np1, nets, nete
 
-  real (kind=real_kind) :: vdp(np,np,2), div(np,np), tmp(np,np,nlev), dt2, w
+  real (kind=real_kind) :: vdp(np,np,2), div(np,np), tmp(np,np,nlev), v(np,np,2,nlev), dt2, w, t
   integer :: stage, ie, k, itgt, ibase, isrc
+  logical :: analytic
+
+  analytic = pmc_kin_wind > 0 .and. test_case(1:17) == 'dcmip2012_test1_3' .and. len_trim(test_case) == 23
 
   do stage = 1, 5
      select case (stage)
      case (1)                     ! u1 = u0 + dt/5 RHS(u0)
         itgt = nm1;  ibase = n0;  isrc = n0;   dt2 = dt/5;    w = eta_ave_w/4
+        t = time
      case (2)                     ! u2 = u0 + dt/5 RHS(u1)
         itgt = np1;  ibase = n0;  isrc = nm1;  dt2 = dt/5;    w = 0
+        t = time + dt/5
      case (3)                     ! u3 = u0 + dt/3 RHS(u2)
         itgt = np1;  ibase = n0;  isrc = np1;  dt2 = dt/3;    w = 0
+        t = time + dt/5
      case (4)                     ! u4 = u0 + 2dt/3 RHS(u3)
         itgt = np1;  ibase = n0;  isrc = np1;  dt2 = 2*dt/3;  w = 0
+        t = time + dt/3
      case (5)                     ! u5 = (5 u1 - u0)/4 + 3dt/4 RHS(u4)
         itgt = np1;  ibase = nm1; isrc = np1;  dt2 = 3*dt/4;  w = 3*eta_ave_w/4
+        t = time + 2*dt/3
         do ie = nets, nete
            elem(ie)%state%dp3d(:,:,:,nm1) = (5*elem(ie)%state%dp3d(:,:,:,nm1) &
                 - elem(ie)%state%dp3d(:,:,:,n0))/4
         end do
      end select
      do ie = nets, nete
+        if (analytic) then
+           call layer_wind(elem(ie), elem(ie)%state%dp3d(:,:,:,isrc), t, v)
+        else
+           v = (elem(ie)%state%v(:,:,:,:,n0) + elem(ie)%state%v(:,:,:,:,np1))/2
+        end if
         do k = 1, nlev
-           vdp(:,:,1) = (elem(ie)%state%v(:,:,1,k,n0) + elem(ie)%state%v(:,:,1,k,np1))/2 &
-                *elem(ie)%state%dp3d(:,:,k,isrc)
-           vdp(:,:,2) = (elem(ie)%state%v(:,:,2,k,n0) + elem(ie)%state%v(:,:,2,k,np1))/2 &
-                *elem(ie)%state%dp3d(:,:,k,isrc)
+           vdp(:,:,1) = v(:,:,1,k)*elem(ie)%state%dp3d(:,:,k,isrc)
+           vdp(:,:,2) = v(:,:,2,k)*elem(ie)%state%dp3d(:,:,k,isrc)
            if (w /= 0) call smf_add_div(ie,k,vdp,elem(ie),w)
            div = divergence_sphere(vdp,deriv,elem(ie))
            tmp(:,:,k) = elem(ie)%spheremp(:,:)*(elem(ie)%state%dp3d(:,:,k,ibase) - dt2*div)
@@ -596,7 +630,49 @@ contains
         end do
      end do
   end do
+  if (analytic) then
+     do ie = nets, nete
+        call layer_wind(elem(ie), elem(ie)%state%dp3d(:,:,:,n0),  time,      elem(ie)%state%v(:,:,:,:,n0))
+        call layer_wind(elem(ie), elem(ie)%state%dp3d(:,:,:,np1), time + dt, elem(ie)%state%v(:,:,:,:,np1))
+     end do
+  end if
+
+  contains
+
+  subroutine layer_wind(el, dp, tw, vw)
+    ! The analytic wind at time tw in the middle of layers of the thickness dp. The middle
+    ! of a layer is displaced from its reference level for the surface pressure of these
+    ! layers. The wind is taken with this displacement from the reference level for the
+    ! analytic surface pressure. The two surface pressures differ by the errors of the
+    ! discrete divergence. With a prescribed wind nothing adjusts the surface pressure, and
+    ! if the wind followed it the errors would accumulate where the surface wind is zero.
+    type (element_t),      intent(in)  :: el
+    real (kind=real_kind), intent(in)  :: dp(np,np,nlev), tw
+    real (kind=real_kind), intent(out) :: vw(np,np,2,nlev)
+
+    real (kind=real_kind) :: pt(np,np), dps(np,np)
+    integer :: i, j, kk
+
+    pt = hvcoord%hyai(1)*hvcoord%ps0
+    do j = 1, np
+       do i = 1, np
+          dps(i,j) = test1_conv_ps(test_case, tw, el%spherep(i,j)%lon, el%spherep(i,j)%lat) &
+               - (pt(i,j) + sum(dp(i,j,:)))
+       end do
+    end do
+    do kk = 1, nlev
+       do j = 1, np
+          do i = 1, np
+             call test1_conv_wind(test_case, tw, el%spherep(i,j)%lon, el%spherep(i,j)%lat, &
+                  pt(i,j) + dp(i,j,kk)/2 + hvcoord%hybm(kk)*dps(i,j), vw(i,j,1,kk), vw(i,j,2,kk))
+          end do
+       end do
+       pt = pt + dp(:,:,kk)
+    end do
+  end subroutine layer_wind
+
   end subroutine pmc_kinematic_dp3d
+#endif
 
 !----------------------------- APPLYCAMFORCING-DYNAMICS ----------------------------
 

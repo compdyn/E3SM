@@ -58,6 +58,7 @@ module physpkg
                              check_energy_gmean, check_energy_gmean_additional_diagn, &
                              print_additional_diagn
 
+  use pmc_phys,         only: pmc_phys_init, pmc_phys_zero
   implicit none
   private
 
@@ -977,6 +978,7 @@ subroutine phys_init( phys_state, phys_tend, pbuf2d, cam_out )
     elseif( microp_scheme == 'MG' .or. microp_scheme == 'P3' ) then 
        if (.not. do_clubb_sgs .and. .not. do_shoc_sgs) call macrop_driver_init(pbuf2d)
        call microp_aero_init()
+       call pmc_phys_init()
        call microp_driver_init(pbuf2d)
        call conv_water_init(pbuf2d)
     end if
@@ -2889,6 +2891,10 @@ end if
        !========================================================================================
        ! Start co-substepping of macrophysics and microphysics
        cld_macmic_ztodt = ztodt/cld_macmic_num_steps
+
+       ! PartMC coupling: the turbulent exchange between the layers accumulates over
+       ! the sub-steps
+       call pmc_phys_zero(lchnk)
 
        ! Clear precip fields that should accumulate.
        prec_sed_macmic = 0._r8

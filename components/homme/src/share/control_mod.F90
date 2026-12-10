@@ -130,6 +130,27 @@ module control_mod
  !                 counted for particles that started with at most this much air above
  !                 them (Pa); for prescribed flows that return only part of the air
  real (kind=real_kind), public :: pmc_ret_cmax = 1.0d99
+! pmc_kin_wind:   wind of the layers in the tests dcmip2012_test1_3[a-h]_conv with pmc_nc > 0.
+!                 0: the prescribed wind at the reference levels, mean of its values at the two
+!                 ends of the step (first order in the time step for the vertical motion);
+!                 1: the analytic wind at the floating layers, at the time of every Runge-Kutta
+!                 stage
+integer, public :: pmc_kin_wind = 1
+ ! pmc_mix_tau:    > 0: test of the turbulent mixing of the particles between the layers,
+ !                 without a physics package. The diffusivity in pressure is
+ !                 (ps - ptop)^2 (1 - zeta^2)/(4 pmc_mix_tau), zeta = 2 (p - ptop)/(ps - ptop) - 1,
+ !                 for which the Legendre polynomial P_l(zeta) decays at the rate
+ !                 l (l + 1)/pmc_mix_tau (s). 0: no mixing.
+ real (kind=real_kind), public :: pmc_mix_tau = 0
+ ! pmc_mix:        EAM: 1: the particles are mixed between the layers by the turbulent
+ !                 exchange that the physics applies to the aerosol. 0: they are not.
+ integer, public :: pmc_mix = 0
+ ! pmc_tag:        EAM with the test tracers of the model (tracers_passive): 1: the tracers
+ !                 TT_LW, TT_MD and TT_HI start from prescribed functions of the pressure and
+ !                 the position (pmc_tag_value), pmc_mix = 1 mixes them with the exchange
+ !                 that also moves the particles, and the statistics compare them with
+ !                 the values of the same functions at the starting points of the particles.
+ integer, public :: pmc_tag = 0
  ! pmc_order:      flux-matched velocity inside a cell. 1: the normal mass flux is uniform
  !                 along each face (velocity linear between opposite faces). 2: the normal
  !                 mass flux varies linearly along each face, with the first moment of the

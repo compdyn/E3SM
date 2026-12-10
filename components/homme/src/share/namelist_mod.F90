@@ -111,8 +111,12 @@ use physical_constants, only : Sx, Sy, Lx, Ly, dx, dy, dx_ref, dy_ref
     pmc_ref, &
     pmc_out_freq, &
     pmc_ret_cmax, &
+    pmc_mix_tau, &
+    pmc_mix, &
+    pmc_tag, &
     pmc_order, &
     pmc_vorder, &
+    pmc_kin_wind, &
     pmc_dp_adjust, &
     vert_remap_q_alg, &
     vert_remap_u_alg, &
@@ -347,8 +351,12 @@ use physical_constants, only : Sx, Sy, Lx, Ly, dx, dy, dx_ref, dy_ref
       pmc_ref, &
       pmc_out_freq, &
       pmc_ret_cmax, &
+      pmc_mix_tau, &
+      pmc_mix, &
+      pmc_tag, &
       pmc_order, &
       pmc_vorder, &
+      pmc_kin_wind, &
       pmc_dp_adjust, &
       vert_remap_q_alg, &
       vert_remap_u_alg, &
@@ -822,8 +830,12 @@ use physical_constants, only : Sx, Sy, Lx, Ly, dx, dy, dx_ref, dy_ref
     call MPI_bcast(pmc_ref,1, MPIinteger_t, par%root,par%comm,ierr)
     call MPI_bcast(pmc_out_freq,1, MPIinteger_t, par%root,par%comm,ierr)
     call MPI_bcast(pmc_ret_cmax,1, MPIreal_t, par%root,par%comm,ierr)
+    call MPI_bcast(pmc_mix_tau,1, MPIreal_t, par%root,par%comm,ierr)
+    call MPI_bcast(pmc_mix,1, MPIinteger_t, par%root,par%comm,ierr)
+    call MPI_bcast(pmc_tag,1, MPIinteger_t, par%root,par%comm,ierr)
     call MPI_bcast(pmc_order,   1, MPIinteger_t, par%root,par%comm,ierr)
     call MPI_bcast(pmc_vorder,  1, MPIinteger_t, par%root,par%comm,ierr)
+    call MPI_bcast(pmc_kin_wind,  1, MPIinteger_t, par%root,par%comm,ierr)
     call MPI_bcast(pmc_dp_adjust,1, MPIinteger_t, par%root,par%comm,ierr)
     call MPI_bcast(vert_remap_q_alg,1, MPIinteger_t, par%root,par%comm,ierr)
     call MPI_bcast(vert_remap_u_alg,1, MPIinteger_t, par%root,par%comm,ierr)
@@ -1233,8 +1245,12 @@ end if
        write(iulog,*)"readnl: pmc_ref           = ",pmc_ref
        write(iulog,*)"readnl: pmc_out_freq      = ",pmc_out_freq
        write(iulog,*)"readnl: pmc_ret_cmax      = ",pmc_ret_cmax
+       write(iulog,*)"readnl: pmc_mix_tau       = ",pmc_mix_tau
+       write(iulog,*)"readnl: pmc_mix           = ",pmc_mix
+       write(iulog,*)"readnl: pmc_tag           = ",pmc_tag
        write(iulog,*)"readnl: pmc_order         = ",pmc_order
        write(iulog,*)"readnl: pmc_vorder        = ",pmc_vorder
+       write(iulog,*)"readnl: pmc_kin_wind      = ",pmc_kin_wind
        write(iulog,*)"readnl: pmc_dp_adjust     = ",pmc_dp_adjust
        if (hv_ref_profiles==0 .and. hv_theta_correction==1) then
           call abortmp("hv_theta_correction=1 requires hv_ref_profiles=1 or 2")

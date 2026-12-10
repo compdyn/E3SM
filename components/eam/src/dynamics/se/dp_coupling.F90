@@ -336,6 +336,8 @@ CONTAINS
   subroutine p_d_coupling(phys_state, phys_tend,  dyn_in)
     use shr_vmath_mod,           only: shr_vmath_log
     use cam_control_mod,         only: adiabatic
+    use pmc_phys,                only: pmc_exch
+    use pmc_particle_mod,        only: pmc_mix_physics, pmc_mix_tracers
     use control_mod,             only: ftype
     use dyn_comp,                only: dom_mt, hvcoord
     use gllfvremap_mod,          only: gfr_fv_phys_to_dyn
@@ -354,6 +356,7 @@ CONTAINS
     real (kind=real_kind), dimension(npsq,pver,nelemd)       :: T_tmp  ! temp array to hold T
     real (kind=real_kind), dimension(npsq,2,pver,nelemd)     :: uv_tmp ! temp array to hold u and v
     real (kind=real_kind), dimension(npsq,pver,pcnst,nelemd) :: q_tmp  ! temp to hold advected constituents
+    real (kind=real_kind), dimension(npsq,pver,nelemd)       :: x_tmp  ! turbulent exchange for the particles
     real (kind=real_kind)    :: dtime
     integer(kind=int_kind)   :: m, i, j, k                 ! loop iterators
     integer(kind=int_kind)   :: gi(2), gj(2)               ! index list used to simplify pg2 case
@@ -386,6 +389,7 @@ CONTAINS
     T_tmp  = 0.0_r8
     uv_tmp = 0.0_r8
     q_tmp  = 0.0_r8
+    x_tmp  = 0.0_r8
 
     if(adiabatic) return
 
@@ -407,13 +411,14 @@ CONTAINS
             do m = 1,pcnst
               q_tmp(ioff,ilyr,m,ie) = phys_state(lchnk)%q(icol,ilyr,m)
             end do
+            x_tmp(ioff,ilyr,ie) = pmc_exch(icol,ilyr,lchnk)
           end do ! ilyr
       	end do ! icol
       end do ! lchnk
 
     else ! local_dp_map
 
-      tsize = 3 + pcnst
+      tsize = 4 + pcnst
 
       allocate( bbuffer(tsize*block_buf_nrecs) )
       allocate( cbuffer(tsize*chunk_buf_nrecs) )
@@ -423,7 +428,7 @@ CONTAINS
         ncols = get_ncols_p(lchnk)
         call chunk_to_block_send_pters(lchnk,pcols,pver+1,tsize,cpter)
         do i = 1,ncols
-           cbuffer(cpter(i,0):cpter(i,0)+2+pcnst) = 0.0_r8
+           cbuffer(cpter(i,0):cpter(i,0)+3+pcnst) = 0.0_r8
         end do
         do icol = 1,ncols
           do ilyr = 1,pver
@@ -433,6 +438,7 @@ CONTAINS
             do m=1,pcnst
               cbuffer(cpter(icol,ilyr)+2+m) = phys_state(lchnk)%q(icol,ilyr,m)
             end do
+            cbuffer(cpter(icol,ilyr)+3+pcnst) = pmc_exch(icol,ilyr,lchnk)
           end do ! ilyr
         end do ! icol
       end do ! lchnk
@@ -459,6 +465,7 @@ CONTAINS
               do m = 1,pcnst
                 q_tmp(icol,ilyr,m,ie) = bbuffer(bpter(icol,ilyr)+2+m)
               end do
+              x_tmp(icol,ilyr,ie) = bbuffer(bpter(icol,ilyr)+3+pcnst)
             end do ! ilyr
           end do ! icol
         end do ! ie
@@ -471,6 +478,11 @@ CONTAINS
     call t_stopf('pd_copy')
 
     if (par%dynproc) then
+      ! PartMC coupling: turbulent mixing of the particles between the layers, with
+      ! the exchange of this physics step (a physics column is a cell of the particles)
+      if (fv_nphys > 0) call pmc_mix_physics(elem, TimeLevel%n0, x_tmp)
+      ! test with tagged particles: the same exchange for the test tracers of the model
+      if (fv_nphys > 0) call pmc_mix_tracers(elem, TimeLevel%n0, x_tmp, q_tmp)
       if (fv_nphys > 0) then
         call t_startf('fv_phys_to_dyn')
         ! Map FV physics state to dynamics grid
