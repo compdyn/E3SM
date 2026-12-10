@@ -640,7 +640,8 @@ contains
   contains
 
   subroutine layer_wind(el, dp, tw, vw)
-    ! The analytic wind at time tw in the middle of layers of the thickness dp. The middle
+    ! The analytic wind at time tw in the middle of layers of the thickness dp (pmc_kin_wind = 1)
+    ! or its mean over their mass (pmc_kin_wind = 2, below written for the middle). The middle
     ! of a layer is displaced from its reference level for the surface pressure of these
     ! layers. The wind is taken with this displacement from the reference level for the
     ! analytic surface pressure. The two surface pressures differ by the errors of the
@@ -650,8 +651,10 @@ contains
     real (kind=real_kind), intent(in)  :: dp(np,np,nlev), tw
     real (kind=real_kind), intent(out) :: vw(np,np,2,nlev)
 
-    real (kind=real_kind) :: pt(np,np), dps(np,np)
-    integer :: i, j, kk
+    ! pmc_kin_wind = 2: two Gauss points across the layer, for the mean over its mass
+    real (kind=real_kind), parameter :: gauss = 0.28867513459481288d0   ! 1/(2 sqrt(3))
+    real (kind=real_kind) :: pt(np,np), dps(np,np), s, b, u1, v1
+    integer :: i, j, kk, m
 
     pt = hvcoord%hyai(1)*hvcoord%ps0
     do j = 1, np
@@ -663,6 +666,18 @@ contains
     do kk = 1, nlev
        do j = 1, np
           do i = 1, np
+             if (pmc_kin_wind == 2) then
+                vw(i,j,:,kk) = 0
+                do m = -1, 1, 2
+                   s = 0.5d0 + m*gauss
+                   b = hvcoord%hybi(kk) + s*(hvcoord%hybi(kk+1) - hvcoord%hybi(kk))
+                   call test1_conv_wind(test_case, tw, el%spherep(i,j)%lon, el%spherep(i,j)%lat, &
+                        pt(i,j) + s*dp(i,j,kk) + b*dps(i,j), u1, v1)
+                   vw(i,j,1,kk) = vw(i,j,1,kk) + u1/2
+                   vw(i,j,2,kk) = vw(i,j,2,kk) + v1/2
+                end do
+                cycle
+             end if
              call test1_conv_wind(test_case, tw, el%spherep(i,j)%lon, el%spherep(i,j)%lat, &
                   pt(i,j) + dp(i,j,kk)/2 + hvcoord%hybm(kk)*dps(i,j), vw(i,j,1,kk), vw(i,j,2,kk))
           end do

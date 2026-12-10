@@ -133,8 +133,9 @@ module control_mod
 ! pmc_kin_wind:   wind of the layers in the tests dcmip2012_test1_3[a-h]_conv with pmc_nc > 0.
 !                 0: the prescribed wind at the reference levels, mean of its values at the two
 !                 ends of the step (first order in the time step for the vertical motion);
-!                 1: the analytic wind at the floating layers, at the time of every Runge-Kutta
-!                 stage
+!                 1: the analytic wind in the middle of the floating layers, at the time of every
+!                 Runge-Kutta stage;
+!                 2: as 1, with the mean of the wind over the mass of the layer
 integer, public :: pmc_kin_wind = 1
 ! pmc_low_tracers: tracers of the tests dcmip2012_test1_3[a-h]_conv. 0: between 2.5 and 12 km, as
 !                 in the test. 1: between the surface and 4 km, around the height of 2 km below
