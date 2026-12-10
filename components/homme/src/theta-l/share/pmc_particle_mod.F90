@@ -19,8 +19,17 @@ module pmc_particle_mod
   ! stretched time, and a population whose number is proportional to the air mass in
   ! every cell stays so in expectation.
   !
-  ! Vertical motion: none between vertical remaps, because the layers are material
-  ! surfaces. At a vertical remap (pmc_remap, called by the driver) the particle keeps its
+  ! Vertical motion: the layers are material surfaces between vertical remaps, so a
+  ! particle stays in its layer. With pmc_vorder = 1 it also keeps its place s in the
+  ! layer, and all particles of a cell and layer move with the mass flux of the layer.
+  ! With pmc_vorder = 2 (the default) the mass flux varies linearly across the layer: at
+  ! the place s it is the flux of the layer plus (s - 1/2) times the difference between
+  ! the bottom and the top of the layer (layer_shear), which comes from the fluxes of the
+  ! layers below and above. Where this difference converges, s changes at the rate that
+  ! keeps the air of the layer uniformly distributed over s (cell_path_rho). With
+  ! pmc_vorder = 3 the difference is limited, so that the velocity at the top and at the
+  ! bottom of the layer stays between the means of the layer and of its neighbour.
+  ! At a vertical remap (pmc_remap, called by the driver) the particle keeps its
   ! place in the cumulative air mass of its cell column and takes the layer that holds
   ! that place. When the physics changes the water vapour and the model puts the layers
   ! back on their reference levels, the particle is remapped in the same way, from the
@@ -49,7 +58,9 @@ module pmc_particle_mod
   ! are sent to the task that owns the element they enter.
   !
   ! pmc_transport = 2 is a control: the horizontal motion uses the wind interpolated to
-  ! the particle instead of the mass fluxes (move_one_interp); all else is the same.
+  ! the particle instead of the mass fluxes (move_one_interp); all else is the same. With
+  ! pmc_vorder >= 2 the wind is also linear across the layer, and s changes as it does for
+  ! the particles that follow the fluxes.
   !
   ! pmc_transport = 3 compares the two kinds of path: instead of the random particles,
   ! pairs start from the same fixed points of every element and layer, one particle of
@@ -57,7 +68,8 @@ module pmc_particle_mod
   !
   use bndry_mod,          only: bndry_exchangev
   use control_mod,        only: pmc_nc, pmc_npart, pmc_stat_freq, pmc_transport, pmc_ref, &
-       pmc_out_freq, pmc_ret_cmax, pmc_order, use_moisture, test_case, prescribed_wind
+       pmc_out_freq, pmc_ret_cmax, pmc_order, pmc_vorder, pmc_flux_check, use_moisture, &
+       test_case, prescribed_wind
   use derivative_mod,     only: subcell_integration
   use dimensions_mod,     only: np, nlev, nelemd, nelem, ne, qsize
   use edge_mod,           only: edge_g, edgevpack_nlyr
@@ -69,7 +81,7 @@ module pmc_particle_mod
   use physical_constants, only: scale_factor_inv, rearth, dd_pi
   use quadrature_mod,     only: gausslobatto, quadrature_t
   use subcell_mass_flux_mod, only: smf_flux, smf_mom, smf_mass0, smf_dg_halo, &
-       smf_grad0, smf_grad1, smf_gradient
+       smf_grad0, smf_grad1, smf_gradient, smf_face_mass
 #if !defined(CAM) && !defined(SCREAM)
   use dcmip2012_test1_conv_mod, only: test1_conv_period, test1_conv_exact_path, &
        test1_conv_exact_tracers
@@ -117,6 +129,11 @@ module pmc_particle_mod
   ! reference coordinates of the element at the GLL nodes, (np,np,2,nlev,nelemd)
   real (kind=real_kind) :: gp(np)
   real (kind=real_kind), allocatable :: disp(:,:,:,:,:)
+  ! pmc_vorder = 2: the same displacement at the bottom of each layer minus that at its top
+  real (kind=real_kind), allocatable :: dslp(:,:,:,:,:)
+  ! pmc_vorder = 2: the mass that enters a cell through each face per unit of s, at the
+  ! bottom of the layer minus at its top (layer_shear), (pmc_nc,pmc_nc,4,nlev,nelemd)
+  real (kind=real_kind), allocatable :: shear(:,:,:,:,:)
   real (kind=real_kind) :: cnum = 0     ! particles per unit air mass
   real (kind=real_kind) :: ptop = 0     ! pressure at the top of the model (Pa)
   logical :: started = .false.
@@ -152,8 +169,8 @@ contains
     real (kind=real_kind), intent(in) :: dt, ptop_in
 
     type (quadrature_t) :: gll
-    real (kind=real_kind) :: vm(np,np,2), one(np,np)
-    integer :: ie, k, a, b
+    real (kind=real_kind) :: vm(np,np,2), one(np,np), dpk(np,np), dist(np,np)
+    integer :: ie, k, a, b, ka, kb
     logical :: due
 
     if (pmc_npart <= 0 .and. pmc_transport /= 3) return
@@ -179,6 +196,11 @@ contains
        gp = gll%points
        deallocate(gll%points, gll%weights)
        if (pmc_transport >= 2) allocate(disp(np,np,2,nlev,nelemd))
+       if (pmc_transport >= 2 .and. pmc_vorder >= 2) allocate(dslp(np,np,2,nlev,nelemd))
+       if (pmc_vorder >= 2) then
+          allocate(shear(pmc_nc,pmc_nc,4,nlev,nelemd))
+          shear = 0
+       end if
        one = 1
        do ie = 1, nelemd
           area(:,:,ie) = subcell_integration(one, np, pmc_nc, elem(ie)%metdet)
@@ -222,7 +244,30 @@ contains
              disp(:,:,2,k,ie) = (elem(ie)%Dinv(:,:,2,1)*vm(:,:,1) &
                   + elem(ie)%Dinv(:,:,2,2)*vm(:,:,2))*(scale_factor_inv*dt)
           end do
+          if (pmc_vorder >= 2) then
+             ! difference across each layer, from the layers above and below (the layer
+             ! itself where one of them is missing), as in face_shear
+             do k = 1, nlev
+                ka = max(k - 1, 1)
+                kb = min(k + 1, nlev)
+                dpk = (elem(ie)%state%dp3d(:,:,k,n0) + elem(ie)%state%dp3d(:,:,k,nt))/2
+                dist = (elem(ie)%state%dp3d(:,:,ka,n0) + elem(ie)%state%dp3d(:,:,ka,nt) &
+                     + elem(ie)%state%dp3d(:,:,kb,n0) + elem(ie)%state%dp3d(:,:,kb,nt))/4
+                if (ka < k .and. kb > k) dist = dist + dpk
+                do a = 1, 2
+                   dslp(:,:,a,k,ie) = dpk*(disp(:,:,a,kb,ie) - disp(:,:,a,ka,ie))/dist
+                   if (pmc_vorder == 3 .and. ka < k .and. kb > k) &
+                        dslp(:,:,a,k,ie) = limited(dslp(:,:,a,k,ie), &
+                        disp(:,:,a,k,ie) - disp(:,:,a,ka,ie), &
+                        disp(:,:,a,kb,ie) - disp(:,:,a,k,ie))
+                end do
+             end do
+          end if
        end do
+    end if
+    if (pmc_vorder >= 2) then
+       call layer_shear(elem, n0, nt)
+       if (due .and. pmc_flux_check > 0) call edge_check(elem, hybrid, n0, nt)
     end if
     call move_all(hybrid)
 
@@ -245,6 +290,76 @@ contains
        end if
     end if
   end subroutine pmc_step
+
+
+  subroutine layer_shear(elem, n0, nt)
+    ! pmc_vorder = 2. shear(i,j,f,k,ie) is the mass that enters cell (i,j) of layer k
+    ! through face f per unit of s at the bottom of the layer, minus that at the top: at
+    ! the place s in the layer the mass that enters per unit of s is
+    ! smf_flux + (s - 1/2) shear. It comes from the fluxes of the layers above and below
+    ! and from the thickness of the layers on the face (face_shear), which is the mean of
+    ! the two ends of the step. The two cells that share a face hold opposite values, as
+    ! for smf_flux, also on an element edge.
+
+    type (element_t), intent(in) :: elem(:)
+    integer,          intent(in) :: n0, nt
+
+    real (kind=real_kind) :: hx(0:pmc_nc,pmc_nc,nlev), hy(pmc_nc,0:pmc_nc,nlev)
+    integer :: ie, i, j, k
+    logical :: lim
+
+    lim = pmc_vorder == 3
+    do ie = 1, nelemd
+       do k = 1, nlev
+          call smf_face_mass((elem(ie)%state%dp3d(:,:,k,n0) &
+               + elem(ie)%state%dp3d(:,:,k,nt))/2, hx(:,:,k), hy(:,:,k))
+       end do
+       do j = 1, pmc_nc
+          do i = 1, pmc_nc
+             call face_shear(nlev, smf_flux(i,j,1,:,ie), hy(i,j-1,:), lim, shear(i,j,1,:,ie))
+             call face_shear(nlev, smf_flux(i,j,2,:,ie), hx(i,j,:), lim, shear(i,j,2,:,ie))
+             call face_shear(nlev, smf_flux(i,j,3,:,ie), hy(i,j,:), lim, shear(i,j,3,:,ie))
+             call face_shear(nlev, smf_flux(i,j,4,:,ie), hx(i-1,j,:), lim, shear(i,j,4,:,ie))
+          end do
+       end do
+    end do
+  end subroutine layer_shear
+
+
+  subroutine edge_check(elem, hybrid, n0, nt)
+    ! pmc_flux_check > 0: the thickness of the layers at the nodes on the element edges
+    ! has to be the same in the two elements that share the edge, because both compute
+    ! the shear of their common faces from it. Prints the largest relative difference.
+
+    type (element_t), intent(in) :: elem(:)
+    type (hybrid_t),  intent(in) :: hybrid
+    integer,          intent(in) :: n0, nt
+
+    real (kind=real_kind) :: v(np,np,2*nlev), halo(0:np+1,0:np+1,2*nlev), loc, glob
+    integer :: ie, k, ierr
+
+    do ie = 1, nelemd
+       v(:,:,1:nlev) = elem(ie)%state%dp3d(:,:,:,n0)
+       v(:,:,nlev+1:2*nlev) = elem(ie)%state%dp3d(:,:,:,nt)
+       call edgeVpack_nlyr(edge_g, elem(ie)%desc, v, 2*nlev, 0, 2*nlev)
+    end do
+    call bndry_exchangeV(hybrid, edge_g)
+    loc = 0
+    do ie = 1, nelemd
+       v(:,:,1:nlev) = elem(ie)%state%dp3d(:,:,:,n0)
+       v(:,:,nlev+1:2*nlev) = elem(ie)%state%dp3d(:,:,:,nt)
+       call smf_dg_halo(edge_g, elem(ie)%desc, halo, 2*nlev, 0, 2*nlev)
+       do k = 1, 2*nlev
+          loc = max(loc, maxval(abs(halo(2:np-1,0,k)/v(2:np-1,1,k) - 1)), &
+               maxval(abs(halo(np+1,2:np-1,k)/v(np,2:np-1,k) - 1)), &
+               maxval(abs(halo(2:np-1,np+1,k)/v(2:np-1,np,k) - 1)), &
+               maxval(abs(halo(0,2:np-1,k)/v(1,2:np-1,k) - 1)))
+       end do
+    end do
+    call MPI_Allreduce(loc, glob, 1, MPIreal_t, MPI_MAX, hybrid%par%comm, ierr)
+    if (hybrid%masterthread) write(iulog,'(a,i7,es10.2)') 'pmc edge: step, largest'// &
+         ' relative difference of the layer thickness across an element edge:', nstep, glob
+  end subroutine edge_check
 
 
   subroutine pmc_remap(elem, nt)
@@ -814,7 +929,7 @@ contains
        nstuck = nstuck + 1
        return
     end if
-    if (pmc_order >= 2) then
+    if (pmc_order >= 2 .or. pmc_vorder >= 2) then
        call move_one_o2(p, dest)
        return
     end if
@@ -956,13 +1071,15 @@ contains
     !   dx/dsigma = f_w (1-x) - f_e x + ((1-x) cw + x ce)(2y-1) + (cn - cs)(x^2-x)
     !   dy/dsigma = f_s (1-y) - f_n y - (ce - cw)(y^2-y) - ((1-y) cs + y cn)(2x-1).
     ! cell_path_o2 integrates this path in one cell. With pmc_order = 3 the air mass is
-    ! not uniform over the cell: see cell_path_rho.
+    ! not uniform over the cell, and with pmc_vorder = 2 the mass flux varies across the
+    ! layer: see cell_path_rho, which then takes the place of cell_path_o2.
 
     integer, intent(in)  :: p
     integer, intent(out) :: dest
 
     real (kind=real_kind), parameter :: tol = 1e-12_real_kind
     real (kind=real_kind) :: f(4), c(4), m0, dm, mt, x, y, tau, sig, sig_end, tau0
+    real (kind=real_kind) :: s, sh(4), g0(2), dg(2)
     integer :: ie, i, j, k, it, e, nzero
     logical :: fail
 
@@ -973,6 +1090,7 @@ contains
     k = p_k(p)
     x = p_x(p)
     y = p_y(p)
+    s = p_s(p)
     tau = p_tau(p)
     nzero = 0
 
@@ -982,13 +1100,21 @@ contains
        c(2) = -6*smf_mom(i,j,2,k,ie)
        c(3) = 6*smf_mom(i,j,3,k,ie)
        c(4) = 6*smf_mom(i,j,4,k,ie)
+       if (pmc_order == 1) c = 0
        m0 = smf_mass0(i,j,k,ie)
        dm = f(1) + f(2) + f(3) + f(4)
        mt = m0 + tau*dm
-       if (pmc_order == 3) then
+       if (pmc_order == 3 .or. pmc_vorder >= 2) then
           tau0 = tau
-          call cell_path_rho(f, c, m0, dm, smf_grad0(i,j,:,k,ie), &
-               smf_grad1(i,j,:,k,ie) - smf_grad0(i,j,:,k,ie), x, y, tau, e, fail)
+          g0 = 0
+          dg = 0
+          sh = 0
+          if (pmc_order == 3) then
+             g0 = smf_grad0(i,j,:,k,ie)
+             dg = smf_grad1(i,j,:,k,ie) - smf_grad0(i,j,:,k,ie)
+          end if
+          if (pmc_vorder >= 2) sh = shear(i,j,:,k,ie)
+          call cell_path_rho(f, c, m0, dm, g0, dg, sh, x, y, s, tau, e, fail)
           sig = tau - tau0
        else
           sig_end = (1 - tau)/mt*log1p_over(dm*(1 - tau)/mt)
@@ -1040,6 +1166,7 @@ contains
     p_j(p) = j
     p_x(p) = x
     p_y(p) = y
+    p_s(p) = s
     p_tau(p) = tau
   end subroutine move_one_o2
 
@@ -1203,34 +1330,45 @@ contains
   end function face_side
 
 
-  subroutine cell_path_rho(f, c, m0, dm, g0, dg, x, y, tau, e, fail)
-    ! As cell_path_o2, for air that is not uniformly distributed over the cell. The air
-    ! mass per unit area of the unit cell is linear in place and in time,
+  subroutine cell_path_rho(f, c, m0, dm, g0, dg, sh, x, y, s, tau, e, fail)
+    ! As cell_path_o2, for air that is not uniformly distributed over the cell and for a
+    ! mass flux that varies across the layer. The air mass per unit area of the unit cell
+    ! is linear in place and in time,
     !   rho = m0 + tau dm + (g0(1) + tau dg(1)) (x - 1/2) + (g0(2) + tau dg(2)) (y - 1/2),
-    ! with tau the fraction of the step, and the mass flux is that of flux_vel plus
-    ! (-dg(1) (x^2-x)/2, -dg(2) (y^2-y)/2). This term has no normal component on the faces,
-    ! and with it the divergence of the mass flux is minus the change of rho during the
-    ! step at every point of the cell. Particles that are distributed as rho at the start
-    ! of the step are so at every tau. The particle moves with the mass flux divided by
-    ! rho, from (x,y) at tau until tau = 1 or until it leaves the cell through face e.
+    ! with tau the fraction of the step, and it is uniformly distributed over the place s
+    ! in the layer (0 at the top, 1 at the bottom). The mass flux at s has three parts:
+    !   1. that of flux_vel;
+    !   2. (-dg(1) (x^2-x)/2, -dg(2) (y^2-y)/2), which has no normal component on the
+    !      faces. With it the divergence of 1 and 2 is minus the change of rho during the
+    !      step at every point of the cell;
+    !   3. (s - 1/2) times the flux that is linear between opposite faces and has the
+    !      values sh on them (inward, in the order of f: face_shear). It adds nothing to
+    !      the flux of the whole layer. Its divergence, -(s - 1/2) sum(sh), is balanced
+    !      by the motion across the layer,
+    !        rho ds/dtau = -sum(sh) s (1 - s)/2,
+    !      which is zero at the top and at the bottom of the layer.
+    ! Particles that are distributed as rho over the cell and uniformly over s at the
+    ! start of the step are so at every tau. The particle moves with the mass flux divided
+    ! by rho, from (x,y,s) at tau until tau = 1 or until it leaves the cell through face e.
 
-    real (kind=real_kind), intent(in)    :: f(4), c(4), m0, dm, g0(2), dg(2)
-    real (kind=real_kind), intent(inout) :: x, y, tau
+    real (kind=real_kind), intent(in)    :: f(4), c(4), m0, dm, g0(2), dg(2), sh(4)
+    real (kind=real_kind), intent(inout) :: x, y, s, tau
     integer,               intent(out)   :: e
     logical,               intent(out)   :: fail
 
     real (kind=real_kind), parameter :: tol = 1e-12_real_kind, hmax = 0.125_real_kind
     integer, parameter :: max_sub = 1000, max_try = 200
-    real (kind=real_kind) :: vmax, rmin, h, x1, y1, hlo, xlo, ylo, hhi, xhi, yhi, hm, xm, ym
-    real (kind=real_kind) :: glo, ghi, u, v
+    real (kind=real_kind) :: vmax, rmin, h, x1, y1, s1, hlo, xlo, ylo, slo, hhi, xhi, yhi, shi
+    real (kind=real_kind) :: hm, xm, ym, sm, glo, ghi, u, v, w
     integer :: sub, try, side, same
 
     e = 0
     fail = .false.
     vmax = max(max(abs(f(4)), abs(f(2))) + max(abs(c(4)), abs(c(2))) + abs(c(3) - c(1))/4 &
-         + abs(dg(1))/8, &
+         + abs(dg(1))/8 + max(abs(sh(4)), abs(sh(2)))/2, &
          max(abs(f(1)), abs(f(3))) + max(abs(c(1)), abs(c(3))) + abs(c(2) - c(4))/4 &
-         + abs(dg(2))/8)
+         + abs(dg(2))/8 + max(abs(sh(1)), abs(sh(3)))/2, &
+         abs(sh(1) + sh(2) + sh(3) + sh(4))/8)
     ! smallest density in the cell during the step
     rmin = min(m0 - (abs(g0(1)) + abs(g0(2)))/2, &
          m0 + dm - (abs(g0(1) + dg(1)) + abs(g0(2) + dg(2)))/2)
@@ -1246,7 +1384,7 @@ contains
           return
        end if
        if (x <= 0 .or. x >= 1 .or. y <= 0 .or. y >= 1) then
-          call rho_vel(f, c, m0, dm, g0, dg, x, y, tau, u, v)
+          call rho_vel(f, c, m0, dm, g0, dg, sh, x, y, s, tau, u, v, w)
           if (y <= 0 .and. v < 0) e = 1
           if (x >= 1 .and. u > 0) e = 2
           if (y >= 1 .and. v > 0) e = 3
@@ -1255,10 +1393,11 @@ contains
        end if
        h = 1 - tau
        if (vmax*h > hmax*rmin) h = hmax*rmin/vmax
-       call rk4_rho(f, c, m0, dm, g0, dg, x, y, tau, h, x1, y1)
+       call rk4_rho(f, c, m0, dm, g0, dg, sh, x, y, s, tau, h, x1, y1, s1)
        if (in_cell(x1, y1)) then
           x = x1
           y = y1
+          s = min(1.0_real_kind, max(0.0_real_kind, s1))
           tau = tau + h
           cycle
        end if
@@ -1266,9 +1405,11 @@ contains
        hlo = 0
        xlo = x
        ylo = y
+       slo = s
        hhi = h
        xhi = x1
        yhi = y1
+       shi = s1
        side = 0
        same = 0
        do try = 1, max_try
@@ -1276,12 +1417,13 @@ contains
           if (ghi <= tol) exit
           glo = face_side(e, xlo, ylo)
           if (glo >= -tol) then
-             call rho_vel(f, c, m0, dm, g0, dg, xlo, ylo, tau + hlo, u, v)
+             call rho_vel(f, c, m0, dm, g0, dg, sh, xlo, ylo, slo, tau + hlo, u, v, w)
              if ((e == 1 .and. v < 0) .or. (e == 2 .and. u > 0) &
                   .or. (e == 3 .and. v > 0) .or. (e == 4 .and. u < 0)) then
                 hhi = hlo
                 xhi = xlo
                 yhi = ylo
+                shi = slo
                 exit
              end if
           end if
@@ -1291,17 +1433,19 @@ contains
              same = 0
           end if
           if (hm <= hlo .or. hm >= hhi) exit
-          call rk4_rho(f, c, m0, dm, g0, dg, x, y, tau, hm, xm, ym)
+          call rk4_rho(f, c, m0, dm, g0, dg, sh, x, y, s, tau, hm, xm, ym, sm)
           if (in_cell(xm, ym)) then
              hlo = hm
              xlo = xm
              ylo = ym
+             slo = sm
              if (side /= 1) same = 0
              side = 1
           else
              hhi = hm
              xhi = xm
              yhi = ym
+             shi = sm
              if (side /= 2) same = 0
              side = 2
           end if
@@ -1310,6 +1454,7 @@ contains
        if (try > max_try) fail = .true.
        x = min(1.0_real_kind, max(0.0_real_kind, xhi))
        y = min(1.0_real_kind, max(0.0_real_kind, yhi))
+       s = min(1.0_real_kind, max(0.0_real_kind, shi))
        tau = min(1.0_real_kind, tau + hhi)
        return
     end do
@@ -1318,37 +1463,94 @@ contains
   end subroutine cell_path_rho
 
 
-  subroutine rk4_rho(f, c, m0, dm, g0, dg, x, y, tau, h, x1, y1)
+  subroutine rk4_rho(f, c, m0, dm, g0, dg, sh, x, y, s, tau, h, x1, y1, s1)
     ! one Runge-Kutta step of length h (fraction of the dynamics step) with rho_vel
 
-    real (kind=real_kind), intent(in)  :: f(4), c(4), m0, dm, g0(2), dg(2), x, y, tau, h
-    real (kind=real_kind), intent(out) :: x1, y1
+    real (kind=real_kind), intent(in)  :: f(4), c(4), m0, dm, g0(2), dg(2), sh(4)
+    real (kind=real_kind), intent(in)  :: x, y, s, tau, h
+    real (kind=real_kind), intent(out) :: x1, y1, s1
 
-    real (kind=real_kind) :: u(4), v(4)
+    real (kind=real_kind) :: u(4), v(4), w(4)
 
-    call rho_vel(f, c, m0, dm, g0, dg, x, y, tau, u(1), v(1))
-    call rho_vel(f, c, m0, dm, g0, dg, x + h/2*u(1), y + h/2*v(1), tau + h/2, u(2), v(2))
-    call rho_vel(f, c, m0, dm, g0, dg, x + h/2*u(2), y + h/2*v(2), tau + h/2, u(3), v(3))
-    call rho_vel(f, c, m0, dm, g0, dg, x + h*u(3), y + h*v(3), tau + h, u(4), v(4))
+    call rho_vel(f, c, m0, dm, g0, dg, sh, x, y, s, tau, u(1), v(1), w(1))
+    call rho_vel(f, c, m0, dm, g0, dg, sh, x + h/2*u(1), y + h/2*v(1), s + h/2*w(1), &
+         tau + h/2, u(2), v(2), w(2))
+    call rho_vel(f, c, m0, dm, g0, dg, sh, x + h/2*u(2), y + h/2*v(2), s + h/2*w(2), &
+         tau + h/2, u(3), v(3), w(3))
+    call rho_vel(f, c, m0, dm, g0, dg, sh, x + h*u(3), y + h*v(3), s + h*w(3), &
+         tau + h, u(4), v(4), w(4))
     x1 = x + h/6*(u(1) + 2*u(2) + 2*u(3) + u(4))
     y1 = y + h/6*(v(1) + 2*v(2) + 2*v(3) + v(4))
+    s1 = s + h/6*(w(1) + 2*w(2) + 2*w(3) + w(4))
   end subroutine rk4_rho
 
 
-  subroutine rho_vel(f, c, m0, dm, g0, dg, x, y, tau, u, v)
-    ! velocity of cell_path_rho at (x,y) and tau: mass flux over density
+  subroutine rho_vel(f, c, m0, dm, g0, dg, sh, x, y, s, tau, u, v, w)
+    ! velocity of cell_path_rho at (x,y,s) and tau: mass flux over density
 
-    real (kind=real_kind), intent(in)  :: f(4), c(4), m0, dm, g0(2), dg(2), x, y, tau
-    real (kind=real_kind), intent(out) :: u, v
+    real (kind=real_kind), intent(in)  :: f(4), c(4), m0, dm, g0(2), dg(2), sh(4)
+    real (kind=real_kind), intent(in)  :: x, y, s, tau
+    real (kind=real_kind), intent(out) :: u, v, w
 
-    real (kind=real_kind) :: rho
+    real (kind=real_kind) :: rho, q
 
     call flux_vel(f, c, x, y, u, v)
     rho = m0 + tau*dm + (g0(1) + tau*dg(1))*(x - 0.5_real_kind) &
          + (g0(2) + tau*dg(2))*(y - 0.5_real_kind)
-    u = (u - dg(1)*(x*x - x)/2)/rho
-    v = (v - dg(2)*(y*y - y)/2)/rho
+    q = s - 0.5_real_kind
+    u = (u + q*(sh(4)*(1 - x) - sh(2)*x) - dg(1)*(x*x - x)/2)/rho
+    v = (v + q*(sh(1)*(1 - y) - sh(3)*y) - dg(2)*(y*y - y)/2)/rho
+    w = -(sh(1) + sh(2) + sh(3) + sh(4))*s*(1 - s)/(2*rho)
   end subroutine rho_vel
+
+
+  subroutine face_shear(n, f, h, limit, g)
+    ! For one cell face and the n layers of the column: f is the mass that crosses the
+    ! face in each layer and h the thickness of the layer on the face (any unit). f/h is
+    ! then the displacement of the air through the face. It is taken to vary linearly
+    ! across layer k with the slope between the middles of the layers k-1 and k+1 (of
+    ! the layer itself and its one neighbour at the top and at the bottom), and g is the
+    ! mass that crosses per unit of s at the bottom of the layer minus that at its top.
+    ! With limit the difference of f/h across the layer is at most twice its difference
+    ! to the layer above and to the layer below, and zero where these two have opposite
+    ! signs (the monotonized central limiter): the displacement at the top and at the
+    ! bottom of the layer then lies between those of the layer and of its neighbour.
+
+    integer,               intent(in)  :: n
+    real (kind=real_kind), intent(in)  :: f(n), h(n)
+    logical,               intent(in)  :: limit
+    real (kind=real_kind), intent(out) :: g(n)
+
+    real (kind=real_kind) :: d, dc
+    integer :: k, ka, kb
+
+    do k = 1, n
+       ka = max(k - 1, 1)
+       kb = min(k + 1, n)
+       ! thickness between the middles of the layers ka and kb
+       d = (h(ka) + h(kb))/2
+       if (ka < k .and. kb > k) d = d + h(k)
+       dc = h(k)*(f(kb)/h(kb) - f(ka)/h(ka))/d
+       if (limit .and. ka < k .and. kb > k) &
+            dc = limited(dc, f(k)/h(k) - f(ka)/h(ka), f(kb)/h(kb) - f(k)/h(k))
+       g(k) = h(k)*dc
+    end do
+  end subroutine face_shear
+
+
+  elemental function limited(dc, da, db) result(d)
+    ! the central difference dc across a layer, limited by twice the differences da and
+    ! db to the layers above and below; zero where da and db have opposite signs
+
+    real (kind=real_kind), intent(in) :: dc, da, db
+    real (kind=real_kind) :: d
+
+    if (da*db <= 0) then
+       d = 0
+    else
+       d = sign(min(abs(dc), 2*abs(da), 2*abs(db)), dc)
+    end if
+  end function limited
 
 
   subroutine rk4_flux(f, c, x, y, h, x1, y1)
@@ -1480,7 +1682,7 @@ contains
     integer, intent(in)  :: p
     integer, intent(out) :: dest
 
-    real (kind=real_kind) :: xi, eta, rem, u(2), x1, y1, th, a
+    real (kind=real_kind) :: xi, eta, rem, u(2), x1, y1, th, a, s
     real (kind=real_kind), parameter :: th_min = 1e-12_real_kind
     integer :: ie, k, it, e
     logical :: crossed
@@ -1495,15 +1697,17 @@ contains
     k = p_k(p)
     xi = -1 + 2*((p_i(p) - 1) + p_x(p))/pmc_nc
     eta = -1 + 2*((p_j(p) - 1) + p_y(p))/pmc_nc
+    s = p_s(p)
     rem = 1 - p_tau(p)     ! fraction of the step still to do
     crossed = p_tau(p) > 0 ! under way: it has come here across an edge in this step
 
     do it = 1, max_cross
-       u = interp_disp(xi, eta, k, ie)
-       u = interp_disp(xi + rem*u(1)/2, eta + rem*u(2)/2, k, ie)
+       u = interp_disp(xi, eta, k, s, ie)
+       u = interp_disp(xi + rem*u(1)/2, eta + rem*u(2)/2, k, s, ie)
        x1 = xi + rem*u(1)
        y1 = eta + rem*u(2)
        if (abs(x1) <= 1 .and. abs(y1) <= 1) then
+          if (pmc_vorder >= 2) call shift_s((xi + x1)/2, (eta + y1)/2, k, ie, 1 - rem, rem, s)
           xi = x1
           eta = y1
           rem = 0
@@ -1538,10 +1742,13 @@ contains
           else
              xi = min(1.0_real_kind, max(-1.0_real_kind, x1))
           end if
+          if (pmc_vorder >= 2) call shift_s(xi, eta, k, ie, 1 - rem, rem, s)
           rem = 0
           nstuck = nstuck + 1
           exit
        end if
+       if (pmc_vorder >= 2) call shift_s(xi + th*(x1 - xi)/2, eta + th*(y1 - eta)/2, k, ie, &
+            1 - rem, rem*th, s)
        xi = min(1.0_real_kind, max(-1.0_real_kind, xi + th*(x1 - xi)))
        eta = min(1.0_real_kind, max(-1.0_real_kind, eta + th*(y1 - eta)))
        rem = rem*(1 - th)
@@ -1587,29 +1794,62 @@ contains
     a = (eta + 1)/2*pmc_nc
     p_j(p) = min(pmc_nc, int(a) + 1)
     p_y(p) = min(1.0_real_kind, max(0.0_real_kind, a - (p_j(p) - 1)))
+    p_s(p) = s
     p_tau(p) = 1 - rem
   end subroutine move_one_interp
 
 
-  function interp_disp(xi, eta, k, ie) result(u)
-    ! disp at a point of the element, by Lagrange interpolation from the GLL nodes
+  subroutine shift_s(xi, eta, k, ie, tau, dtau, s)
+    ! pmc_vorder = 2, for a particle that is moved by the interpolated wind: the motion
+    ! across the layer of cell_path_rho during the part dtau of the step that starts at
+    ! tau, with the shear and the air mass of the cell that holds (xi, eta)
 
-    real (kind=real_kind), intent(in) :: xi, eta
+    real (kind=real_kind), intent(in)    :: xi, eta, tau, dtau
+    integer,               intent(in)    :: k, ie
+    real (kind=real_kind), intent(inout) :: s
+
+    real (kind=real_kind) :: m, z
+    integer :: i, j
+
+    i = min(pmc_nc, max(1, int((xi + 1)/2*pmc_nc) + 1))
+    j = min(pmc_nc, max(1, int((eta + 1)/2*pmc_nc) + 1))
+    m = smf_mass0(i,j,k,ie) + (tau + dtau/2)*sum(smf_flux(i,j,:,k,ie))
+    ! ds/dtau = -a s (1 - s) keeps s/(1 - s) exp(a tau)
+    z = exp(-sum(shear(i,j,:,k,ie))/(2*m)*dtau)
+    s = s*z/(1 - s + s*z)
+  end subroutine shift_s
+
+
+  function interp_disp(xi, eta, k, s, ie) result(u)
+    ! disp at a point of the element, by Lagrange interpolation from the GLL nodes; with
+    ! pmc_vorder = 2 it varies linearly across the layer, and s is the place in the layer
+
+    real (kind=real_kind), intent(in) :: xi, eta, s
     integer,               intent(in) :: k, ie
     real (kind=real_kind) :: u(2)
 
-    real (kind=real_kind) :: lx(np), ly(np)
+    real (kind=real_kind) :: lx(np), ly(np), q
     integer :: a, b
 
     call lagrange(xi, lx)
     call lagrange(eta, ly)
     u = 0
-    do b = 1, np
-       do a = 1, np
-          u(1) = u(1) + lx(a)*ly(b)*disp(a,b,1,k,ie)
-          u(2) = u(2) + lx(a)*ly(b)*disp(a,b,2,k,ie)
+    if (pmc_vorder >= 2) then
+       q = s - 0.5_real_kind
+       do b = 1, np
+          do a = 1, np
+             u(1) = u(1) + lx(a)*ly(b)*(disp(a,b,1,k,ie) + q*dslp(a,b,1,k,ie))
+             u(2) = u(2) + lx(a)*ly(b)*(disp(a,b,2,k,ie) + q*dslp(a,b,2,k,ie))
+          end do
        end do
-    end do
+    else
+       do b = 1, np
+          do a = 1, np
+             u(1) = u(1) + lx(a)*ly(b)*disp(a,b,1,k,ie)
+             u(2) = u(2) + lx(a)*ly(b)*disp(a,b,2,k,ie)
+          end do
+       end do
+    end if
   end function interp_disp
 
 
@@ -1838,20 +2078,35 @@ contains
     !   5 layer (all cells of the globe)
     ! Transport errors that are systematic show up in the larger groups first. Group 1 is
     ! also given for the cells of the lowest layer alone, and for the layer where it is
-    ! largest.
+    ! largest. A second line gives chi2 for the upper and the lower half of every cell
+    ! and layer (s below and above 1/2), each with half of the cell's mass: it is 1 if the
+    ! particles are uniformly distributed across the layers.
 
     type (hybrid_t),       intent(in) :: hybrid
     real (kind=real_kind), intent(in) :: mass(:,:,:,:)
 
-    integer, allocatable :: cnt(:,:,:,:)
+    integer, allocatable :: cnt(:,:,:,:), cup(:,:,:,:)
     real (kind=real_kind) :: loc(9+3*nlev), glob(9+3*nlev), lam, n, chi2(7), bias
+    real (kind=real_kind) :: hloc(3), hglob(3)
     integer :: p, ie, k, ierr, imax(3), gmax(3), kmax
 
-    allocate(cnt(pmc_nc,pmc_nc,nlev,nelemd))
+    allocate(cnt(pmc_nc,pmc_nc,nlev,nelemd), cup(pmc_nc,pmc_nc,nlev,nelemd))
     cnt = 0
+    cup = 0
+    hloc = 0
     do p = 1, npart
        cnt(p_i(p),p_j(p),p_k(p),p_ie(p)) = cnt(p_i(p),p_j(p),p_k(p),p_ie(p)) + 1
+       if (p_s(p) < 0.5_real_kind) &
+            cup(p_i(p),p_j(p),p_k(p),p_ie(p)) = cup(p_i(p),p_j(p),p_k(p),p_ie(p)) + 1
+       hloc(3) = hloc(3) + p_s(p)
     end do
+    ! hloc: sum of (n-lam)^2/lam over the halves, particles in the upper halves, sum of s
+    do ie = 1, nelemd
+       hloc(1) = hloc(1) + sum(((cup(:,:,:,ie) - cnum*mass(:,:,:,ie)/2)**2 &
+            + (cnt(:,:,:,ie) - cup(:,:,:,ie) - cnum*mass(:,:,:,ie)/2)**2) &
+            /(cnum*mass(:,:,:,ie)/2))
+    end do
+    hloc(2) = sum(cup)
 
     ! loc: 1-4 sums of (n-lam)^2/lam for groups 1-4, 5-8 the numbers of groups, 9 the
     ! number of particles, then for each layer the totals of n and of lam and the sum of
@@ -1879,9 +2134,10 @@ contains
        loc(8) = loc(8) + 1
     end do
     loc(9) = npart
-    deallocate(cnt)
+    deallocate(cnt, cup)
 
     call MPI_Allreduce(loc, glob, size(loc), MPIreal_t, MPI_SUM, hybrid%par%comm, ierr)
+    call MPI_Allreduce(hloc, hglob, size(hloc), MPIreal_t, MPI_SUM, hybrid%par%comm, ierr)
     imax = (/ ncross_max, nmigrated, nstuck /)
     call MPI_Allreduce(imax(1), gmax(1), 1, MPIinteger_t, MPI_MAX, hybrid%par%comm, ierr)
     call MPI_Allreduce(imax(2:3), gmax(2:3), 2, MPIinteger_t, MPI_SUM, hybrid%par%comm, ierr)
@@ -1904,6 +2160,10 @@ contains
             glob(10:9+nlev)/glob(10+nlev:9+2*nlev)
        write(iulog,'(a,i7,500f8.4)') 'pmc layer chi2: ', nstep, &
             glob(10+2*nlev:9+3*nlev)/(glob(5)/nlev)
+       write(iulog,'(a,i7,f9.4,2f10.6)') 'pmc half: step, chi2 by the upper and lower'// &
+            ' halves of the cells and layers, fraction of the particles in the upper'// &
+            ' halves, mean place in the layer:', nstep, hglob(1)/(2*glob(5)), &
+            hglob(2)/glob(9), hglob(3)/glob(9)
     end if
   end subroutine statistics
 
@@ -1985,6 +2245,11 @@ contains
     !   pressure (hPa) between the particle and the place where the air of its starting
     !   point is now. Particles that started below pmc_ret_cmax only, as for pmc return.
     !
+    ! pmc groups, pmc places: the same distance for the sample in 10 groups of equal
+    !   ranges of the starting pressure, from the model top to pmc_ret_cmax below it, and
+    !   in 10 groups of the place s of the particle in its layer now. For each group the
+    !   number of particles, the mean and the largest distance.
+    !
     ! pmc tracer: every particle carries the initial values of the four tracers of the
     !   test at its starting point. Their error is the difference from the exact solution
     !   at the place and time of the particle. For the sample of all particles: the l2
@@ -2012,6 +2277,8 @@ contains
     integer, allocatable :: cnt(:,:,:,:)
     real (kind=real_kind) :: r(3), rx(3), px, pnow, above, d, d0, dp, qc(nq), qe(nq), w, lam
     real (kind=real_kind) :: total, period, q(2), acc, em(nq), ec(nq), en(nq), ex(nq)
+    integer, parameter :: ng = 10
+    real (kind=real_kind) :: bsum(2,ng,2,2), bglob(2,ng,2,2), bmax(ng,2,2), bgmax(ng,2,2)
     integer :: p, m, b, ierr, iq, stride, ie, i, j, k
     logical :: returned, cells
     character(len=6) :: how(2) = (/ 'fluxes', 'wind  ' /)
@@ -2037,6 +2304,8 @@ contains
     lmax = 0
     tloc = 0
     tlmax = 0
+    bsum = 0
+    bmax = 0
     do p = 1, npart
        if (.not. cells .and. &
             mod(nint(mod(abs(p_id(p)), 1.0e9_real_kind)), stride) /= 0) cycle
@@ -2097,7 +2366,19 @@ contains
        b = int((log10(max(d, 1e-5_real_kind)) + 5)*(nbin/10)) + 1
        b = min(nbin, max(1, b))
        loc(7+b,m) = loc(7+b,m) + 1
+       ! in ng groups of the starting pressure (up to pmc_ret_cmax below the model top),
+       ! and of the place in the layer now
+       b = min(ng, int(ng*p_c0(p)/pmc_ret_cmax) + 1)
+       bsum(1,b,1,m) = bsum(1,b,1,m) + 1
+       bsum(2,b,1,m) = bsum(2,b,1,m) + d
+       bmax(b,1,m) = max(bmax(b,1,m), d)
+       b = min(ng, int(ng*p_s(p)) + 1)
+       bsum(1,b,2,m) = bsum(1,b,2,m) + 1
+       bsum(2,b,2,m) = bsum(2,b,2,m) + d
+       bmax(b,2,m) = max(bmax(b,2,m), d)
     end do
+    call MPI_Allreduce(bsum, bglob, size(bsum), MPIreal_t, MPI_SUM, hybrid%par%comm, ierr)
+    call MPI_Allreduce(bmax, bgmax, size(bmax), MPIreal_t, MPI_MAX, hybrid%par%comm, ierr)
     call MPI_Allreduce(loc, glob, size(loc), MPIreal_t, MPI_SUM, hybrid%par%comm, ierr)
     call MPI_Allreduce(lmax, gmax, size(lmax), MPIreal_t, MPI_MAX, hybrid%par%comm, ierr)
     call MPI_Allreduce(tloc, tglob, size(tloc), MPIreal_t, MPI_SUM, hybrid%par%comm, ierr)
@@ -2158,6 +2439,17 @@ contains
                   glob(1,m), glob(2,m)/glob(1,m), sqrt(glob(3,m)/glob(1,m)), q, gmax(1,m), &
                   glob(4,m)/glob(1,m), sqrt(glob(5,m)/glob(1,m)), gmax(2,m), &
                   glob(6,m)/glob(1,m), glob(7,m)/glob(1,m), gmax(3,m)
+             ! the same distance by the starting pressure and by the place in the layer
+             write(iulog,'(a,a,a,i7,f9.4,10(f8.0,2f9.2))') 'pmc groups: ', how(m), &
+                  ' step, days, in 10 groups of the starting pressure from the top the'// &
+                  ' number, the mean and the largest distance from the exact path (km):', &
+                  nstep, time/86400, (bglob(1,b,1,m), bglob(2,b,1,m)/max(bglob(1,b,1,m), &
+                  1.0_real_kind), bgmax(b,1,m), b = 1, ng)
+             write(iulog,'(a,a,a,i7,f9.4,10(f8.0,2f9.2))') 'pmc places: ', how(m), &
+                  ' step, days, in 10 groups of the place in the layer from its top the'// &
+                  ' number, the mean and the largest distance from the exact path (km):', &
+                  nstep, time/86400, (bglob(1,b,2,m), bglob(2,b,2,m)/max(bglob(1,b,2,m), &
+                  1.0_real_kind), bgmax(b,2,m), b = 1, ng)
           end if
           write(iulog,'(a,a,a,i7,f9.4,f14.0,8es11.3)') 'pmc tracer: ', how(m), &
                ' step, days, particles, for each of the 4 tracers the l2 and the linf norm'// &

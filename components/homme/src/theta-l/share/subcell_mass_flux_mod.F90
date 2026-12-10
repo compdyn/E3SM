@@ -70,7 +70,7 @@ module subcell_mass_flux_mod
   public :: smf_init1, smf_init2, smf_step_begin, smf_step_end
   public :: smf_add_div, smf_add_laplace, smf_save_local, smf_add_dss
   public :: smf_flux, smf_mom, smf_mass0, smf_dg_halo
-  public :: smf_grad0, smf_grad1, smf_gradient
+  public :: smf_grad0, smf_grad1, smf_gradient, smf_face_mass
 
   real (kind=real_kind), allocatable :: smf_flux(:,:,:,:,:)  ! (nc,nc,4,nlev,nelemd)
   real (kind=real_kind), allocatable :: smf_mom(:,:,:,:,:)   ! (nc,nc,4,nlev,nelemd)
@@ -168,6 +168,20 @@ contains
     g(:,:,1) = 12*matmul(mmat, matmul(p, transpose(imat)))
     g(:,:,2) = 12*matmul(imat, matmul(p, transpose(mmat)))
   end subroutine smf_gradient
+
+
+  subroutine smf_face_mass(dp, hx, hy)
+    ! Integrals of the layer thickness dp along the cell faces, in the reference
+    ! coordinate: hx(i,j) for the face between the cells (i,j) and (i+1,j), hy(i,j) for the
+    ! face between (i,j) and (i,j+1). On an element edge only the nodes of the edge count,
+    ! where dp is the same in the two elements, so both find the same value for the face.
+
+    real (kind=real_kind), intent(in)  :: dp(np,np)
+    real (kind=real_kind), intent(out) :: hx(0:pmc_nc,pmc_nc), hy(pmc_nc,0:pmc_nc)
+
+    hx = matmul(matmul(bnd, dp), transpose(imat))
+    hy = matmul(matmul(imat, dp), transpose(bnd))
+  end subroutine smf_face_mass
 
 
   subroutine lagrange_at(x, gp, l)

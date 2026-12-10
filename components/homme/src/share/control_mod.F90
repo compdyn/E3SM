@@ -138,6 +138,14 @@ module control_mod
  !                 The control with interpolated winds (pmc_transport = 2) always uses the
  !                 uniform air mass of 1.
  integer, public :: pmc_order = 3
+ ! pmc_vorder:     velocity of the particles across a layer. 1: all particles of a cell
+ !                 and layer move with the mass flux of the layer, and keep their place
+ !                 in the layer between vertical remaps. 2: the mass flux varies linearly
+ !                 across the layer, with the difference between the fluxes of the layers
+ !                 above and below, and the particles move within the layer so that they
+ !                 stay uniformly distributed over its air mass. 3: as 2, with the
+ !                 difference limited (monotonized central limiter).
+ integer, public :: pmc_vorder = 2
  ! pmc_dp_adjust:  how the water vapour change of the physics changes the air mass, and
  !                 what the test particles do then. 4: the model's own way, and the
  !                 particles follow the dry air. Where the surface pressure takes the

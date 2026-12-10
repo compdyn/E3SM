@@ -6780,6 +6780,16 @@ that varies linearly over each cell. The control with interpolated winds
 Default: 3
 </entry>
 
+<entry id="pmc_vorder" type="integer" category="se"
+       group="ctl_nl" valid_values="1,2,3" >
+Particle velocity of the PartMC coupling across a layer. 1: all particles of a cell and
+layer move with the mass flux of the layer. 2: the mass flux varies linearly across the
+layer, with the difference between the fluxes of the layers above and below, and the
+particles move within the layer so that they stay uniformly distributed over its air mass.
+3: as 2, with the difference across the layer limited (monotonized central limiter).
+Default: 2
+</entry>
+
 <entry id="pmc_dp_adjust" type="integer" category="se"
        group="ctl_nl" valid_values="0,1,2,3,4" >
 Water vapor change of the physics and the test particles of the PartMC coupling. 4: the
