@@ -336,8 +336,8 @@ CONTAINS
   subroutine p_d_coupling(phys_state, phys_tend,  dyn_in)
     use shr_vmath_mod,           only: shr_vmath_log
     use cam_control_mod,         only: adiabatic
-    use pmc_phys,                only: pmc_exch
-    use pmc_particle_mod,        only: pmc_mix_physics, pmc_mix_tracers
+    use pmc_phys,                only: pmc_exch, pmc_draft, pmc_ndraft
+    use pmc_particle_mod,        only: pmc_mix_physics, pmc_mix_tracers, pmc_conv_physics
     use control_mod,             only: ftype
     use dyn_comp,                only: dom_mt, hvcoord
     use gllfvremap_mod,          only: gfr_fv_phys_to_dyn
@@ -357,6 +357,7 @@ CONTAINS
     real (kind=real_kind), dimension(npsq,2,pver,nelemd)     :: uv_tmp ! temp array to hold u and v
     real (kind=real_kind), dimension(npsq,pver,pcnst,nelemd) :: q_tmp  ! temp to hold advected constituents
     real (kind=real_kind), dimension(npsq,pver,nelemd)       :: x_tmp  ! turbulent exchange for the particles
+    real (kind=real_kind), dimension(npsq,pver,pmc_ndraft,nelemd) :: c_tmp  ! deep convection for the particles
     real (kind=real_kind)    :: dtime
     integer(kind=int_kind)   :: m, i, j, k                 ! loop iterators
     integer(kind=int_kind)   :: gi(2), gj(2)               ! index list used to simplify pg2 case
@@ -390,6 +391,7 @@ CONTAINS
     uv_tmp = 0.0_r8
     q_tmp  = 0.0_r8
     x_tmp  = 0.0_r8
+    c_tmp  = 0.0_r8
 
     if(adiabatic) return
 
@@ -412,13 +414,14 @@ CONTAINS
               q_tmp(ioff,ilyr,m,ie) = phys_state(lchnk)%q(icol,ilyr,m)
             end do
             x_tmp(ioff,ilyr,ie) = pmc_exch(icol,ilyr,lchnk)
+            c_tmp(ioff,ilyr,:,ie) = pmc_draft(icol,ilyr,:,lchnk)
           end do ! ilyr
       	end do ! icol
       end do ! lchnk
 
     else ! local_dp_map
 
-      tsize = 4 + pcnst
+      tsize = 4 + pcnst + pmc_ndraft
 
       allocate( bbuffer(tsize*block_buf_nrecs) )
       allocate( cbuffer(tsize*chunk_buf_nrecs) )
@@ -428,7 +431,7 @@ CONTAINS
         ncols = get_ncols_p(lchnk)
         call chunk_to_block_send_pters(lchnk,pcols,pver+1,tsize,cpter)
         do i = 1,ncols
-           cbuffer(cpter(i,0):cpter(i,0)+3+pcnst) = 0.0_r8
+           cbuffer(cpter(i,0):cpter(i,0)+3+pcnst+pmc_ndraft) = 0.0_r8
         end do
         do icol = 1,ncols
           do ilyr = 1,pver
@@ -439,6 +442,9 @@ CONTAINS
               cbuffer(cpter(icol,ilyr)+2+m) = phys_state(lchnk)%q(icol,ilyr,m)
             end do
             cbuffer(cpter(icol,ilyr)+3+pcnst) = pmc_exch(icol,ilyr,lchnk)
+            do m=1,pmc_ndraft
+              cbuffer(cpter(icol,ilyr)+3+pcnst+m) = pmc_draft(icol,ilyr,m,lchnk)
+            end do
           end do ! ilyr
         end do ! icol
       end do ! lchnk
@@ -466,6 +472,9 @@ CONTAINS
                 q_tmp(icol,ilyr,m,ie) = bbuffer(bpter(icol,ilyr)+2+m)
               end do
               x_tmp(icol,ilyr,ie) = bbuffer(bpter(icol,ilyr)+3+pcnst)
+              do m = 1,pmc_ndraft
+                c_tmp(icol,ilyr,m,ie) = bbuffer(bpter(icol,ilyr)+3+pcnst+m)
+              end do
             end do ! ilyr
           end do ! icol
         end do ! ie
@@ -483,6 +492,9 @@ CONTAINS
       if (fv_nphys > 0) call pmc_mix_physics(elem, TimeLevel%n0, x_tmp)
       ! test with tagged particles: the same exchange for the test tracers of the model
       if (fv_nphys > 0) call pmc_mix_tracers(elem, TimeLevel%n0, x_tmp, q_tmp)
+      ! then, as for the aerosol of the physics, the transport by deep convection
+      if (fv_nphys > 0) call pmc_conv_physics(elem, TimeLevel%n0, c_tmp)
+      if (fv_nphys > 0) call pmc_conv_tracers(elem, TimeLevel%n0, c_tmp, q_tmp)
       if (fv_nphys > 0) then
         call t_startf('fv_phys_to_dyn')
         ! Map FV physics state to dynamics grid
@@ -509,6 +521,78 @@ CONTAINS
     end if ! par%dynproc
 
   end subroutine p_d_coupling
+  !=================================================================================================
+  !=================================================================================================
+  subroutine pmc_conv_tracers(elem, n0, cv, q)
+    ! PartMC coupling, test with tagged particles: transport the test tracers q (per unit moist
+    ! air, on the physics columns) with the routine that the physics uses for tracers in deep
+    ! convection and the mass fluxes cv that move the particles (pmc_conv_physics). The mixing
+    ! ratio per unit dry air is transported, with the dry air masses that the particles see. The
+    ! sub-steps are those of the convective transport of the aerosol.
+    use control_mod,             only: pmc_conv, pmc_tag
+    use pmc_convection_mod,      only: pmc_conv_fluxes
+    use pmc_particle_mod,        only: pmc_tag_index, pmc_column_mass, pmc_started
+    use pmc_phys,                only: pmc_ndraft
+    use zm_transport,            only: zm_transport_tracer
+    implicit none
+    type(element_t),       intent(in)    :: elem(:)
+    integer,               intent(in)    :: n0
+    real (kind=real_kind), intent(in)    :: cv(:,:,:,:)
+    real (kind=real_kind), intent(inout) :: q(:,:,:,:)
+    ! the routine skips the first constituent
+    integer, parameter :: nt = size(pmc_tag_index) + 1
+    real (kind=real_kind) :: mref(fv_nphys*fv_nphys,pver), mtot(fv_nphys*fv_nphys,pver)
+    real (kind=real_kind) :: b(pver,pmc_ndraft), mu(0:pver), md(0:pver), cmax
+    real (kind=real_kind), dimension(1,pver)    :: fu, fd, du, eu, ed, dp
+    real (kind=real_kind), dimension(1,pver,nt) :: r, dr, fracis
+    logical :: active, dotr(nt)
+    integer :: ie, c, k, it, n, nsub, jt(1), mx(1), ideep(1)
+    !---------------------------------------------------------------------------
+    if (pmc_conv == 0 .or. pmc_tag == 0 .or. .not. pmc_started()) return
+    if (any(pmc_tag_index == 0)) return
+    dotr = .true.
+    dotr(1) = .false.
+    fracis = 1.0_r8
+    ideep = 1
+    do ie = 1,nelemd
+      call pmc_column_mass(elem, n0, ie, mref, mtot)
+      do c = 1,fv_nphys*fv_nphys
+        b = cv(c,1:pver,:,ie)
+        call pmc_conv_fluxes(pver, b(:,1), b(:,2), b(:,3), b(:,4), mu, md, active)
+        if (.not. active) cycle
+        cmax = maxval((mu(1:pver) + b(:,1) + md(0:pver-1) + b(:,3))/mref(c,:))
+        nsub = 1
+        if (cmax > 1.0_r8 + 1.0e-6_r8) nsub = 1 + int(cmax)
+        jt = pver
+        mx = 1
+        do k = 1,pver
+          if (maxval(b(k,:)) > 0.0_r8) then
+            jt = min(jt(1), k)
+            mx = k
+          end if
+        end do
+        ! fluxes of a sub-step at the top of the layers, and their changes per unit mass
+        dp(1,:) = mref(c,:)
+        fu(1,:) = mu(0:pver-1)/nsub
+        fd(1,:) = -md(0:pver-1)/nsub
+        eu(1,:) = b(:,1)/nsub/dp(1,:)
+        du(1,:) = b(:,2)/nsub/dp(1,:)
+        ed(1,:) = b(:,3)/nsub/dp(1,:)
+        r = 0.0_r8
+        do it = 2,nt
+          r(1,:,it) = q(c,:,pmc_tag_index(it-1),ie)*mtot(c,:)/mref(c,:)
+        end do
+        do n = 1,nsub
+          call zm_transport_tracer(1, pver, dotr, r, nt, fu, fd, du, eu, ed, dp, jt, mx, ideep, &
+               1, 1, fracis, dr, dp, 1.0_r8)
+          r(:,:,2:nt) = r(:,:,2:nt) + dr(:,:,2:nt)
+        end do
+        do it = 2,nt
+          q(c,:,pmc_tag_index(it-1),ie) = r(1,:,it)*mref(c,:)/mtot(c,:)
+        end do
+      end do
+    end do
+  end subroutine pmc_conv_tracers
   !=================================================================================================
   !=================================================================================================
   subroutine derived_phys(phys_state, phys_tend, pbuf2d)

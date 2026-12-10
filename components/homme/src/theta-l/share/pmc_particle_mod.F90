@@ -59,6 +59,11 @@ module pmc_particle_mod
   ! No horizontal OpenMP threading. Particles that leave the elements of this MPI task
   ! are sent to the task that owns the element they enter.
   !
+  ! The parameterized transport of the physics moves the particles between the layers of
+  ! their column after the physics: turbulent mixing as jumps between neighbouring layers
+  ! (pmc_mix), deep convection along the drafts and with the subsidence between them
+  ! (pmc_conv).
+  !
   ! pmc_transport = 2 is a control: the horizontal motion uses the wind interpolated to
   ! the particle instead of the mass fluxes (move_one_interp); all else is the same. With
   ! pmc_vorder >= 2 the wind is also linear across the layer, and s changes as it does for
@@ -71,7 +76,7 @@ module pmc_particle_mod
   use bndry_mod,          only: bndry_exchangev
   use control_mod,        only: pmc_nc, pmc_npart, pmc_stat_freq, pmc_transport, pmc_ref, &
        pmc_out_freq, pmc_ret_cmax, pmc_order, pmc_vorder, pmc_flux_check, use_moisture, &
-       test_case, prescribed_wind, pmc_mix_tau, pmc_mix, pmc_tag, pmc_low_tracers
+       test_case, prescribed_wind, pmc_mix_tau, pmc_mix, pmc_conv, pmc_tag, pmc_low_tracers
   use derivative_mod,     only: subcell_integration
   use dimensions_mod,     only: np, nlev, nelemd, nelem, ne, qsize
   use edge_mod,           only: edge_g, edgevpack_nlyr
@@ -82,6 +87,7 @@ module pmc_particle_mod
   use parallel_mod,       only: abortmp, MPIreal_t, MPIinteger_t, MPI_SUM, MPI_MAX, &
        MPI_STATUS_SIZE
   use physical_constants, only: scale_factor_inv, rearth, dd_pi
+  use pmc_convection_mod, only: pmc_conv_fluxes, pmc_conv_path
   use quadrature_mod,     only: gausslobatto, quadrature_t
   use subcell_mass_flux_mod, only: smf_flux, smf_mom, smf_mass0, smf_dg_halo, &
        smf_grad0, smf_grad1, smf_gradient, smf_face_mass
@@ -95,7 +101,7 @@ module pmc_particle_mod
   save
 
   public :: pmc_step, pmc_remap, pmc_vapor_layers, pmc_mix_physics, pmc_mix_tracers
-  public :: pmc_tag_value
+  public :: pmc_tag_value, pmc_conv_physics, pmc_column_mass, pmc_started
 
   ! particles of this task
   integer :: npart = 0
@@ -657,6 +663,98 @@ contains
        end if
     end if
   end subroutine pmc_mix_physics
+
+
+  subroutine pmc_conv_physics(elem, n0, cv)
+    ! EAM, after the physics: cv(c,k,1:4,ie) is the dry air mass per unit area (Pa) that the
+    ! deep convection entrained into the updraft, detrained from the updraft, entrained
+    ! into the downdraft and detrained from the downdraft in layer k of the physics column
+    ! c = i + (j - 1) pmc_nc of element ie, which is cell (i,j) of the particles. The
+    ! particles move between the layers accordingly (pmc_conv), with the air mass that
+    ! their numbers refer to. The layers are those of time level n0.
+
+    type (element_t),      intent(in) :: elem(:)
+    integer,               intent(in) :: n0
+    real (kind=real_kind), intent(in) :: cv(:,:,:,:)
+
+    real (kind=real_kind), allocatable :: m(:,:,:), bud(:,:,:,:), mu(:,:,:), md(:,:,:)
+    logical,               allocatable :: active(:,:)
+    real (kind=real_kind) :: loc(4), glob(4)
+    integer :: ie, i, j, c, p, nride, ncol2, ierr
+
+    if (pmc_conv == 0 .or. .not. started .or. pmc_transport == 3) return
+    call t_startf('pmc_conv')
+    call reference_mass(elem, n0)
+    ncol2 = pmc_nc*pmc_nc
+    allocate(m(nlev,ncol2,nelemd), bud(nlev,4,ncol2,nelemd), mu(0:nlev,ncol2,nelemd), &
+         md(0:nlev,ncol2,nelemd), active(ncol2,nelemd))
+    do ie = 1, nelemd
+       do j = 1, pmc_nc
+          do i = 1, pmc_nc
+             c = i + (j - 1)*pmc_nc
+             m(:,c,ie) = refmass(i,j,:,ie)/area(i,j,ie)
+             bud(:,:,c,ie) = cv(c,1:nlev,1:4,ie)
+             call pmc_conv_fluxes(nlev, bud(:,1,c,ie), bud(:,2,c,ie), bud(:,3,c,ie), &
+                  bud(:,4,c,ie), mu(:,c,ie), md(:,c,ie), active(c,ie))
+          end do
+       end do
+    end do
+    nride = 0
+    do p = 1, npart
+       ie = p_ie(p)
+       c = p_i(p) + (p_j(p) - 1)*pmc_nc
+       if (.not. active(c,ie)) cycle
+       call pmc_conv_path(nlev, m(:,c,ie), bud(:,1,c,ie), bud(:,2,c,ie), bud(:,3,c,ie), &
+            bud(:,4,c,ie), mu(:,c,ie), md(:,c,ie), p_k(p), p_s(p), nride)
+    end do
+    call t_stopf('pmc_conv')
+    if (pmc_stat_freq > 0) then
+       if (mod(nstep, pmc_stat_freq) == 0) then
+          loc(1) = npart
+          loc(2) = nride
+          loc(3) = count(active)
+          loc(4) = size(active)
+          call MPI_Allreduce(loc, glob, 4, MPIreal_t, MPI_SUM, mix_comm, ierr)
+          if (mix_master) write(iulog,'(a,i8,es12.4,f10.4)') 'pmc convection: step, rides '// &
+               'in drafts per particle in this physics step, fraction of the columns with '// &
+               'deep convection:', nstep, glob(2)/max(glob(1), 1.0_real_kind), glob(3)/glob(4)
+       end if
+    end if
+    deallocate(m, bud, mu, md, active)
+  end subroutine pmc_conv_physics
+
+
+  function pmc_started() result(r)
+    ! true when the particles exist (from the first dynamics step)
+    logical :: r
+    r = started
+  end function pmc_started
+
+
+  subroutine pmc_column_mass(elem, n0, ie, mref, mtot)
+    ! EAM: the reference mass of the particles and the total air mass of the layers per unit
+    ! area (Pa) in the physics columns of element ie, at time level n0
+
+    type (element_t),      intent(in)  :: elem(:)
+    integer,               intent(in)  :: n0, ie
+    real (kind=real_kind), intent(out) :: mref(:,:), mtot(:,:)
+
+    real (kind=real_kind) :: r(pmc_nc,pmc_nc), t(pmc_nc,pmc_nc)
+    integer :: i, j, k
+
+    do k = 1, nlev
+       t = subcell_integration(elem(ie)%state%dp3d(:,:,k,n0), np, pmc_nc, elem(ie)%metdet)
+       r = t
+       if (pmc_ref == 1) r = subcell_integration(elem(ie)%state%dp3d(:,:,k,n0) &
+            *(1 - elem(ie)%state%Q(:,:,k,1)), np, pmc_nc, elem(ie)%metdet)
+       do j = 1, pmc_nc
+          do i = 1, pmc_nc
+             mref(i+(j-1)*pmc_nc,k) = r(i,j)/area(i,j,ie)
+             mtot(i+(j-1)*pmc_nc,k) = t(i,j)/area(i,j,ie)
+          end do
+       end do
+    end do
+  end subroutine pmc_column_mass
 
 
   subroutine pmc_tag_value(p, r, v)

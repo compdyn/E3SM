@@ -113,6 +113,7 @@ use physical_constants, only : Sx, Sy, Lx, Ly, dx, dy, dx_ref, dy_ref
     pmc_ret_cmax, &
     pmc_mix_tau, &
     pmc_mix, &
+    pmc_conv, &
     pmc_tag, &
     pmc_order, &
     pmc_vorder, &
@@ -354,6 +355,7 @@ use physical_constants, only : Sx, Sy, Lx, Ly, dx, dy, dx_ref, dy_ref
       pmc_ret_cmax, &
       pmc_mix_tau, &
       pmc_mix, &
+      pmc_conv, &
       pmc_tag, &
       pmc_order, &
       pmc_vorder, &
@@ -834,6 +836,7 @@ use physical_constants, only : Sx, Sy, Lx, Ly, dx, dy, dx_ref, dy_ref
     call MPI_bcast(pmc_ret_cmax,1, MPIreal_t, par%root,par%comm,ierr)
     call MPI_bcast(pmc_mix_tau,1, MPIreal_t, par%root,par%comm,ierr)
     call MPI_bcast(pmc_mix,1, MPIinteger_t, par%root,par%comm,ierr)
+    call MPI_bcast(pmc_conv,1, MPIinteger_t, par%root,par%comm,ierr)
     call MPI_bcast(pmc_tag,1, MPIinteger_t, par%root,par%comm,ierr)
     call MPI_bcast(pmc_order,   1, MPIinteger_t, par%root,par%comm,ierr)
     call MPI_bcast(pmc_vorder,  1, MPIinteger_t, par%root,par%comm,ierr)
@@ -1250,6 +1253,7 @@ end if
        write(iulog,*)"readnl: pmc_ret_cmax      = ",pmc_ret_cmax
        write(iulog,*)"readnl: pmc_mix_tau       = ",pmc_mix_tau
        write(iulog,*)"readnl: pmc_mix           = ",pmc_mix
+       write(iulog,*)"readnl: pmc_conv          = ",pmc_conv
        write(iulog,*)"readnl: pmc_tag           = ",pmc_tag
        write(iulog,*)"readnl: pmc_order         = ",pmc_order
        write(iulog,*)"readnl: pmc_vorder        = ",pmc_vorder

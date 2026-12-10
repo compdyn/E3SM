@@ -58,7 +58,7 @@ module physpkg
                              check_energy_gmean, check_energy_gmean_additional_diagn, &
                              print_additional_diagn
 
-  use pmc_phys,         only: pmc_phys_init, pmc_phys_zero
+  use pmc_phys,         only: pmc_phys_init, pmc_phys_zero, pmc_phys_history
   implicit none
   private
 
@@ -3153,6 +3153,9 @@ end if
          call check_tracers_chng(state, tracerint, "cmfmca", nstep, ztodt,  zero_tracers)
 
          call t_stopf('tphysbc_aerosols')
+
+         ! PartMC coupling: history fields of what the particles get
+         call pmc_phys_history(lchnk)
 
       end if
    end if ! l_tracer_aero

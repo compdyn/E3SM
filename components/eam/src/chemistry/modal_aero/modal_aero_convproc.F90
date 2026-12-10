@@ -1524,6 +1524,7 @@ subroutine ma_convproc_tend(                                           &
 
    use shr_kind_mod, only: r8=>shr_kind_r8
    use ppgrid, only: pcols, pver
+   use pmc_phys, only: pmc_phys_set_conv
    use physconst, only: gravit, rair, rhoh2o
    use constituents, only: pcnst, cnst_name
 
@@ -1900,6 +1901,10 @@ i_loop_main_aa: &
 !        courantmax = max( courantmax, (eudp(k)+eddp(k))*dt/dp_i(k) )  ! old version - incorrect
          courantmax = max( courantmax, ( mu_i(k+1)+eudp(k)-md_i(k)+eddp(k) )*dt/dp_i(k) )
       end do ! k
+
+! PartMC coupling: the same budgets for the particles (mb/s to Pa per physics step)
+      if (iconvtype == 1) call pmc_phys_set_conv( lchnk, icol, 100.0_r8*dt,   &
+                                 eudp(1:pver), dudp(1:pver), eddp(1:pver), dddp(1:pver) )
 
 ! number of time substeps needed to maintain "courant number" <= 1
       ntsub = 1

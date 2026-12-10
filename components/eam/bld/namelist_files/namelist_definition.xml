@@ -6786,6 +6786,15 @@ the turbulent exchange that the physics applies to the aerosol. 0: they are not.
 Default: 0
 </entry>
 
+<entry id="pmc_conv" type="integer" category="se"
+       group="ctl_nl" valid_values="0,1" >
+Test particles of the PartMC coupling. 1: the particles are transported by the updrafts,
+the downdrafts and the compensating subsidence of the deep convection, with the mass fluxes
+that the convective transport of the aerosol uses (needs convproc_do_aer = .true.). 0: they
+are not.
+Default: 0
+</entry>
+
 <entry id="pmc_tag" type="integer" category="se"
        group="ctl_nl" valid_values="0,1" >
 Test particles of the PartMC coupling, with tracers_passive. 1: the test tracers TT_LW, TT_MD

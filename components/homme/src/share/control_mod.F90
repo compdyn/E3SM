@@ -151,10 +151,17 @@ integer, public :: pmc_low_tracers = 0
  ! pmc_mix:        EAM: 1: the particles are mixed between the layers by the turbulent
  !                 exchange that the physics applies to the aerosol. 0: they are not.
  integer, public :: pmc_mix = 0
+ ! pmc_conv:       EAM: 1: the particles are transported by the deep convection of the physics:
+ !                 entrained into its updrafts and downdrafts, detrained from them, and moved
+ !                 with the air that subsides between them (pmc_convection_mod), after the
+ !                 turbulent mixing. 0: they are not.
+ integer, public :: pmc_conv = 0
  ! pmc_tag:        EAM with the test tracers of the model (tracers_passive): 1: the tracers
  !                 TT_LW, TT_MD and TT_HI start from prescribed functions of the pressure and
  !                 the position (pmc_tag_value), pmc_mix = 1 mixes them with the exchange
- !                 that also moves the particles, and the statistics compare them with
+ !                 that also moves the particles, pmc_conv = 1 transports them with the
+ !                 model's routine for tracers in deep convection and the mass fluxes that
+ !                 also move the particles, and the statistics compare them with
  !                 the values of the same functions at the starting points of the particles.
  integer, public :: pmc_tag = 0
  ! pmc_order:      flux-matched velocity inside a cell. 1: the normal mass flux is uniform
