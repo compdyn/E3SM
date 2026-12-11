@@ -76,7 +76,8 @@ module pmc_particle_mod
   use bndry_mod,          only: bndry_exchangev
   use control_mod,        only: pmc_nc, pmc_npart, pmc_stat_freq, pmc_transport, pmc_ref, &
        pmc_out_freq, pmc_ret_cmax, pmc_order, pmc_vorder, pmc_flux_check, use_moisture, &
-       test_case, prescribed_wind, pmc_mix_tau, pmc_mix, pmc_conv, pmc_tag, pmc_low_tracers
+       test_case, prescribed_wind, pmc_mix_tau, pmc_mix, pmc_conv, pmc_tag, pmc_low_tracers, &
+       pmc_field_out
   use derivative_mod,     only: subcell_integration
   use dimensions_mod,     only: np, nlev, nelemd, nelem, ne, qsize
   use edge_mod,           only: edge_g, edgevpack_nlyr
@@ -350,7 +351,7 @@ contains
                call mix_statistics(hybrid, nstep*dt)
 #if !defined(CAM) && !defined(SCREAM)
           if (prescribed_wind == 1 .and. test_case(1:17) == 'dcmip2012_test1_3') &
-               call exact_statistics(hybrid, nstep*dt)
+               call exact_statistics(elem, hybrid, nstep*dt)
 #endif
        end if
     end if
@@ -2974,7 +2975,7 @@ contains
 
 
 #if !defined(CAM) && !defined(SCREAM)
-  subroutine exact_statistics(hybrid, time)
+  subroutine exact_statistics(elem, hybrid, time)
     ! In the prescribed flows of the transport tests 3a to 3f the air that started at a point is
     ! at a known place at every time (test1_conv_exact_path). Printed here:
     !
@@ -3003,10 +3004,14 @@ contains
     !
     ! Particles moved by the fluxes and by the interpolated wind are counted apart.
 
+    type (element_t),      intent(in) :: elem(:)
     type (hybrid_t),       intent(in) :: hybrid
     real (kind=real_kind), intent(in) :: time
 
     integer, parameter :: nq = 4, nbin = 500, nsample = 300000
+    real (kind=real_kind), allocatable :: fs(:,:,:,:,:), fe(:,:,:,:,:)
+    integer, allocatable :: fn(:,:,:,:)
+    logical :: fields
     real (kind=real_kind) :: loc(7+nbin,2), glob(7+nbin,2), lmax(3,2), gmax(3,2)
     real (kind=real_kind) :: tloc(2*nq+1,2), tglob(2*nq+1,2), tlmax(2*nq,2), tgmax(2*nq,2)
     real (kind=real_kind) :: cloc(4*nq+1), cglob(4*nq+1), clmax(2*nq), cgmax(2*nq)
@@ -3026,6 +3031,15 @@ contains
     ! (not for the tracers near the surface, for which the exact values of all particles would
     ! need their paths)
     cells = returned .and. pmc_transport /= 3 .and. pmc_low_tracers == 0
+    ! all particles by cell and layer for the maps of pmc_field_out
+    fields = pmc_field_out == 1 .and. pmc_transport /= 3
+    if (fields) then
+       allocate(fs(nq,pmc_nc,pmc_nc,nlev,nelemd), fe(nq,pmc_nc,pmc_nc,nlev,nelemd), &
+            fn(pmc_nc,pmc_nc,nlev,nelemd))
+       fs = 0
+       fe = 0
+       fn = 0
+    end if
     if (pmc_transport == 3) then
        total = real(nelem, real_kind)*nlev*npts
     else
@@ -3047,7 +3061,7 @@ contains
     bsum = 0
     bmax = 0
     do p = 1, npart
-       if (.not. cells .and. &
+       if (.not. (cells .or. fields) .and. &
             mod(nint(mod(abs(p_id(p)), 1.0e9_real_kind)), stride) /= 0) cycle
        if (pmc_transport == 2 .or. (pmc_transport == 3 .and. p_id(p) < 0)) then
           m = 2
@@ -3067,12 +3081,18 @@ contains
        else
           call test1_conv_exact_tracers(test_case, time, r, pnow, qe)
        end if
+       if (fields) then
+          fs(:,i,j,k,ie) = fs(:,i,j,k,ie) + qc
+          fe(:,i,j,k,ie) = fe(:,i,j,k,ie) + qe
+          fn(i,j,k,ie) = fn(i,j,k,ie) + 1
+       end if
        if (cells) then
           csum(:,i,j,k,ie) = csum(:,i,j,k,ie) + qc
           esum(:,i,j,k,ie) = esum(:,i,j,k,ie) + qe
           cnt(i,j,k,ie) = cnt(i,j,k,ie) + 1
-          if (mod(nint(mod(abs(p_id(p)), 1.0e9_real_kind)), stride) /= 0) cycle
        end if
+       if ((cells .or. fields) .and. &
+            mod(nint(mod(abs(p_id(p)), 1.0e9_real_kind)), stride) /= 0) cycle
        ! equal weights of the layers: the number in a layer is as its air mass
        w = 1
        if (pmc_transport /= 3) w = area(i,j,ie)/mass_end(i,j,k,ie)*(1.0e5_real_kind/nlev)
@@ -3206,7 +3226,59 @@ contains
                sqrt(cglob(2*nq+iq)/cglob(3*nq+iq)), iq = 1, nq)
        end if
     end if
+    if (fields) then
+       call write_tracer_cells(elem, fs, fe, fn)
+       deallocate(fs, fe, fn)
+    end if
   end subroutine exact_statistics
+
+
+  subroutine write_tracer_cells(elem, fs, fe, fn)
+    ! pmc_field_out = 1: write, for every cell and layer of this task, the number of particles,
+    ! the sums of the values of the 4 tracers that they carry, and the sums of the exact
+    ! values at their places, to pmc_tcells_SSSSSSS_RRRRR.bin (step, task), as a stream:
+    !   nelemd, pmc_nc, nlev, nstep (integers)
+    !   for each element: GlobalId; for its cells (i then j) the latitude and longitude of
+    !   the centre (radians) and the area on the unit sphere; the numbers (integer, cells and
+    !   layers), the sums of the carried values and the sums of the exact values (4 tracers,
+    !   cells, layers)
+
+    type (element_t),      intent(in) :: elem(:)
+    real (kind=real_kind), intent(in) :: fs(:,:,:,:,:), fe(:,:,:,:,:)
+    integer,               intent(in) :: fn(:,:,:,:)
+
+    real (kind=real_kind) :: geo(3,pmc_nc,pmc_nc), lx(np), ly(np), r(3)
+    integer :: ie, i, j, a, b, u
+    character(len=40) :: name
+
+    write(name,'(a,i7.7,a,i5.5,a)') 'pmc_tcells_', nstep, '_', myrank, '.bin'
+    open(newunit=u, file=trim(name), access='stream', form='unformatted', status='replace')
+    write(u) nelemd, pmc_nc, nlev, nstep
+    do ie = 1, nelemd
+       do j = 1, pmc_nc
+          call lagrange(-1 + 2*(j - 0.5_real_kind)/pmc_nc, ly)
+          do i = 1, pmc_nc
+             call lagrange(-1 + 2*(i - 0.5_real_kind)/pmc_nc, lx)
+             r = 0
+             do b = 1, np
+                do a = 1, np
+                   r = r + lx(a)*ly(b)*xyz(:,a,b,ie)
+                end do
+             end do
+             r = r/sqrt(sum(r*r))
+             geo(1,i,j) = asin(r(3))
+             geo(2,i,j) = atan2(r(2), r(1))
+          end do
+       end do
+       geo(3,:,:) = area(:,:,ie)
+       write(u) elem(ie)%GlobalId
+       write(u) geo
+       write(u) fn(:,:,:,ie)
+       write(u) fs(:,:,:,:,ie)
+       write(u) fe(:,:,:,:,ie)
+    end do
+    close(u)
+  end subroutine write_tracer_cells
 #endif
 
 

@@ -157,6 +157,12 @@ integer, public :: pmc_low_tracers = 0
  !                 and moved with the air that subsides between them (pmc_convection_mod), after
  !                 the turbulent mixing. Needs convproc_do_aer = .true. 0: they are not.
  integer, public :: pmc_conv = 1
+ ! pmc_field_out:  tests dcmip2012_test1_3[a-h]_conv: 1: write the tracers of the model and the
+ !                 exact solution at the GLL points at the end of the run (pmc_qfields_RRRRR.bin),
+ !                 and the sums of the values that the particles carry and of the exact values
+ !                 at their places, by cell and layer, whenever the particle errors are printed
+ !                 (pmc_tcells_SSSSSSS_RRRRR.bin). 0: none.
+ integer, public :: pmc_field_out = 0
  ! pmc_tag:        EAM with the test tracers of the model (tracers_passive): 1: the tracers
  !                 TT_LW, TT_MD and TT_HI start from prescribed functions of the pressure and
  !                 the position (pmc_tag_value), pmc_mix = 1 mixes them with the exchange

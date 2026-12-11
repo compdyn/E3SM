@@ -3,7 +3,7 @@ module dcmip2012_test1_conv_mod
   ! Based on DCMIP 2012 tests 1-1,2,3.
 
   use parallel_mod,       only: abortmp
-  use control_mod,        only: pmc_low_tracers
+  use control_mod,        only: pmc_low_tracers, pmc_field_out
   ! Use physical constants consistent with HOMME
   use physical_constants, only: a => rearth0, Rd => Rgas, g, cp, pi => dd_pi, p0
 
@@ -681,7 +681,9 @@ contains
 
     real(rt) :: q(np,np,5), lon, lat, z, p, phis, u, v, w, T, phis_ps, ps, rho, time, &
          hya, hyb, a, b, reldif, linf_num(qsize), linf_den(qsize), now, r(3), q4(4), per
-    integer :: ie, k, iq, i, j
+    real(rt), allocatable :: qx(:,:,:,:,:)
+    integer :: ie, k, iq, i, j, unit
+    character(len=40) :: name
     logical :: use_w, midway
 
     ! Set time to 0 to get the initial conditions.
@@ -694,6 +696,8 @@ contains
 
     linf_num = 0
     linf_den = 0
+    ! pmc_field_out = 1: the exact solution at the GLL points, written below with the tracers
+    if (pmc_field_out == 1) allocate(qx(np,np,nlev,4,nelemd))
     do ie = 1,nelemd
        global_shared_buf(ie,:2*qsize) = 0._rt
        do k = 1,nlev
@@ -730,6 +734,7 @@ contains
              end do
           end do
           
+          if (pmc_field_out == 1) qx(:,:,k,:,ie) = q(:,:,1:4)
           do iq = 1,qsize
              global_shared_buf(ie,2*iq-1) = global_shared_buf(ie,2*iq-1) + &
                   sum(elem(ie)%spheremp*(elem(ie)%state%Q(:,:,k,iq) - q(:,:,iq))**2)
@@ -744,6 +749,26 @@ contains
     end do
 
     call wrap_repro_sum(nvars=2*qsize, comm=par%comm)
+
+    if (pmc_field_out == 1) then
+       ! the tracers of the model and the exact solution at the GLL points of this task, to
+       ! pmc_qfields_RRRRR.bin as a stream: nelemd, np, nlev (integers), the time (s); for
+       ! each element GlobalId, the latitude and the longitude (radians) and the spheremp
+       ! weights of the points (np, np), the first 4 tracers (np, np, nlev, 4) and the exact
+       ! values (np, np, nlev, 4)
+       write(name,'(a,i5.5,a)') 'pmc_qfields_', par%rank, '.bin'
+       open(newunit=unit, file=trim(name), access='stream', form='unformatted', &
+            status='replace')
+       write(unit) nelemd, np, nlev, now
+       do ie = 1, nelemd
+          write(unit) elem(ie)%GlobalId
+          write(unit) elem(ie)%spherep(:,:)%lat, elem(ie)%spherep(:,:)%lon, elem(ie)%spheremp
+          write(unit) elem(ie)%state%Q(:,:,:,1:4)
+          write(unit) qx(:,:,:,:,ie)
+       end do
+       close(unit)
+       deallocate(qx)
+    end if
     do iq = 1, qsize
        linf_num(iq) = pmax_1d(linf_num(iq:iq), par)
        linf_den(iq) = pmax_1d(linf_den(iq:iq), par)
