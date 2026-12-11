@@ -148,14 +148,15 @@ integer, public :: pmc_low_tracers = 0
  !                 for which the Legendre polynomial P_l(zeta) decays at the rate
  !                 l (l + 1)/pmc_mix_tau (s). 0: no mixing.
  real (kind=real_kind), public :: pmc_mix_tau = 0
- ! pmc_mix:        EAM: 1: the particles are mixed between the layers by the turbulent
- !                 exchange that the physics applies to the aerosol. 0: they are not.
- integer, public :: pmc_mix = 0
- ! pmc_conv:       EAM: 1: the particles are transported by the deep convection of the physics:
- !                 entrained into its updrafts and downdrafts, detrained from them, and moved
- !                 with the air that subsides between them (pmc_convection_mod), after the
- !                 turbulent mixing. 0: they are not.
- integer, public :: pmc_conv = 0
+ ! pmc_mix:        EAM: 1 (default): the particles are mixed between the layers by the
+ !                 turbulent exchange that the physics applies to the aerosol. 0: they are not
+ !                 (tests of the resolved transport alone).
+ integer, public :: pmc_mix = 1
+ ! pmc_conv:       EAM: 1 (default): the particles are transported by the deep convection of
+ !                 the physics: entrained into its updrafts and downdrafts, detrained from them,
+ !                 and moved with the air that subsides between them (pmc_convection_mod), after
+ !                 the turbulent mixing. Needs convproc_do_aer = .true. 0: they are not.
+ integer, public :: pmc_conv = 1
  ! pmc_tag:        EAM with the test tracers of the model (tracers_passive): 1: the tracers
  !                 TT_LW, TT_MD and TT_HI start from prescribed functions of the pressure and
  !                 the position (pmc_tag_value), pmc_mix = 1 mixes them with the exchange

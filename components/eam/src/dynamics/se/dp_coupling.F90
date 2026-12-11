@@ -28,6 +28,8 @@ module dp_coupling
   private
   public :: d_p_coupling, p_d_coupling
 
+  logical :: pmc_checked = .false.   ! pmc_check_physics has run
+
 CONTAINS
   !=================================================================================================
   !=================================================================================================
@@ -487,6 +489,7 @@ CONTAINS
     call t_stopf('pd_copy')
 
     if (par%dynproc) then
+      if (.not. pmc_checked) call pmc_check_physics()
       ! PartMC coupling: turbulent mixing of the particles between the layers, with
       ! the exchange of this physics step (a physics column is a cell of the particles)
       if (fv_nphys > 0) call pmc_mix_physics(elem, TimeLevel%n0, x_tmp)
@@ -593,6 +596,28 @@ CONTAINS
       end do
     end do
   end subroutine pmc_conv_tracers
+  !=================================================================================================
+  subroutine pmc_check_physics()
+    ! PartMC coupling, once, when the model has particles: they get the turbulent mixing
+    ! (pmc_mix) and the deep convection (pmc_conv) of the physics only with the physics on
+    ! the finite-volume grid, and the deep convection only with the convective transport of
+    ! the aerosol, which supplies the mass fluxes. Both are on by default, so stop rather
+    ! than run the particles silently without them.
+    use control_mod,             only: pmc_npart, pmc_transport, pmc_mix, pmc_conv
+    use phys_control,            only: phys_getopts
+    use cam_abortutils,          only: endrun
+    logical :: do_aer
+
+    pmc_checked = .true.
+    if (pmc_npart <= 0 .or. pmc_transport == 3) return
+    if ((pmc_mix == 1 .or. pmc_conv == 1) .and. fv_nphys <= 0) call endrun( &
+         'PartMC particles: pmc_mix = 1 and pmc_conv = 1 need fv_nphys > 0; set them to 0 '// &
+         'for the resolved transport alone')
+    call phys_getopts(convproc_do_aer_out = do_aer)
+    if (pmc_conv == 1 .and. .not. do_aer) call endrun( &
+         'PartMC particles: pmc_conv = 1 needs convproc_do_aer = .true.; set pmc_conv = 0 '// &
+         'to run the particles without deep convection')
+  end subroutine pmc_check_physics
   !=================================================================================================
   !=================================================================================================
   subroutine derived_phys(phys_state, phys_tend, pbuf2d)
